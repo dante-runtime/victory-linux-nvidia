@@ -152,12 +152,23 @@ pub fn flush() {
 
 /// Gives the existing writer a short chance to save after the fatal GPU report.
 pub fn flush_on_gpu_failure() {
+    DURABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(Some(recorder)) = BOOK.get() {
         recorder
             .writer
             .request_flush(std::time::Duration::from_millis(250));
     }
 }
+
+/// Whether appends are flushed to the disk: only once the GPU failed (the
+/// machine may not live long after). Otherwise the system writes them when
+/// it will. A flush forces a journal commit, which on a rotating disk the
+/// title keeps busy waits seconds, and Wine's server (one thread opening and
+/// closing files for the whole process) waits on that journal with it, and
+/// with the server every thread of ours (see `prepared::save`). A crash
+/// without the flush loses the last appends, or leaves a record cut short:
+/// the files are read up to their last whole record (`book`).
+static DURABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn flush_book(book: &Mutex<Book>) {
     // The timer and shutdown may both flush. Keep their writes in order while
@@ -182,7 +193,9 @@ fn flush_book(book: &Mutex<Book>) {
             .open(dir.join(file))
             .and_then(|mut f| {
                 append_bytes(&mut f, bytes)?;
-                f.sync_data()?;
+                if DURABLE.load(std::sync::atomic::Ordering::Relaxed) {
+                    f.sync_data()?;
+                }
                 Ok(())
             });
         if let Err(e) = written {
