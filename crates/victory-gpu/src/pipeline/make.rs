@@ -518,7 +518,12 @@ fn wait(p: &Pending, frame: u64) {
             since: started,
         });
         waited.count(started);
-        if waited.frame != frame {
+        // A thread that read an older frame number gets nothing, rather
+        // than resetting the newer frame's budget to spend again.
+        if frame < waited.frame {
+            return;
+        }
+        if frame > waited.frame {
             waited.frame = frame;
             waited.spent = Duration::ZERO;
         }
