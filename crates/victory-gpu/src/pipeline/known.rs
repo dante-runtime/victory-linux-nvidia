@@ -260,6 +260,38 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
     at as u64
 }
 
+/// Whether a warm worker's end, as `victory warm` words it, means the driver's
+/// compiler crashed or hung on its pipeline: an exception code (`0xC...`,
+/// what a worker ends with on a crash) or no answer in time. An ordinary exit
+/// code is not: a worker that could not write its cache (a full disk exits
+/// with 2) leaves a pipeline the compiler never failed on.
+pub fn ends_compiler(why: &str) -> bool {
+    let Some(code) = why.trim().strip_prefix("exit code: ") else {
+        return true;
+    };
+    let code = code.trim();
+    let code = match code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => code.parse::<i64>().ok().map(|c| c as u32),
+    };
+    code.is_none_or(|c| c >= 0xC000_0000)
+}
+
+/// The pipeline a line of `warm-bad.txt` leaves out: its first word, unless the
+/// line is a comment or the rest records an end that is not the compiler's
+/// ([`ends_compiler`]); lists written before that check named those too.
+pub fn bad_line_key(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    if line.starts_with('#') {
+        return None;
+    }
+    let (key, why) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    if key.is_empty() || (!why.trim().is_empty() && !ends_compiler(why)) {
+        return None;
+    }
+    Some(key)
+}
+
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     warm_catalog(dir).0
@@ -724,6 +756,29 @@ impl GraphicsState {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_crashes_and_hangs_end_the_compiler() {
+        assert!(super::ends_compiler("exit code: 0xc0000005"));
+        assert!(super::ends_compiler("exit code: -1073741819"));
+        assert!(super::ends_compiler("unresponsive for 45 s"));
+        assert!(super::ends_compiler("ended the compiler in a run: []"));
+        assert!(!super::ends_compiler("exit code: 2"));
+        assert!(!super::ends_compiler("exit code: 1"));
+    }
+
+    #[test]
+    fn bad_lines_without_a_compiler_failure_name_nothing() {
+        assert_eq!(super::bad_line_key("k1 exit code: 0xc0000005"), Some("k1"));
+        assert_eq!(
+            super::bad_line_key("k2 ended the compiler in a run: []"),
+            Some("k2")
+        );
+        assert_eq!(super::bad_line_key("k3"), Some("k3"));
+        assert_eq!(super::bad_line_key("k4 exit code: 2"), None);
+        assert_eq!(super::bad_line_key("# k5 exit code: 0xc0000005"), None);
+        assert_eq!(super::bad_line_key(""), None);
+    }
     use super::*;
 
     #[test]

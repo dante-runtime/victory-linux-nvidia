@@ -81,7 +81,7 @@ pub fn run(
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad: HashSet<&str> = bad.lines().filter_map(known::bad_line_key).collect();
     let refused_before = std::fs::read_to_string(&refused_file).unwrap_or_default();
     let given_up: HashSet<&str> = refusals(&refused_before, &revision)
         .into_iter()
@@ -187,7 +187,13 @@ pub fn run(
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            // The title leaves out what `warm-bad.txt` names for good, so only
+            // a crash or a hang goes there. A worker that ended with an
+            // ordinary exit code did not crash the compiler: the title makes
+            // that pipeline itself, under its own crash guard.
+            if known::ends_compiler(&why) {
+                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            }
             lock(&state).2 += 1;
         },
     )?;
