@@ -27,7 +27,21 @@ pub(super) struct Spans {
     ticks_per_ms: f64,
     next: usize,
     sums: Sums,
+    /// The kind of the title's queue each submission in the ring is of, and
+    /// per kind what the card worked on them (0 graphics, 1 others): the host
+    /// runs all on one queue, the console the two beside each other.
+    kinds: Vec<u32>,
+    by_kind: [(u64, u64); 2],
+    /// The last submissions: kind, milliseconds the card worked.
+    recent: std::collections::VecDeque<(u32, f64)>,
     feed: Option<Feed>,
+}
+
+/// The kind (D3D12's numbering: 0 direct, 2 compute) of the title's queue the
+/// submission being sent is of.
+static KIND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn queue_kind(kind: u32) {
+    KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
@@ -170,7 +184,19 @@ impl Host {
             }
             feed.stamps[i] = [phases[0], phases[1], phases[2], crate::timeline::ticks(), 0];
         }
+        let before = spans.sums.busy;
         spans.sums.add(start, end);
+        let took = spans.sums.busy - before;
+        let kind = spans.kinds[i];
+        let part = &mut spans.by_kind[usize::from(kind != 0)];
+        *part = (part.0 + u64::from(start != 0 && end >= start), part.1 + took);
+        if start != 0 {
+            spans.recent.push_back((kind, took as f64 / spans.ticks_per_ms));
+            if spans.recent.len() > 40 {
+                spans.recent.pop_front();
+            }
+        }
+        spans.kinds[i] = KIND.load(std::sync::atomic::Ordering::Relaxed);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -261,6 +287,9 @@ impl Host {
                 ticks_per_ms: freq as f64 / 1000.0,
                 next: 0,
                 sums: Sums::default(),
+                kinds: vec![0; SPANS],
+                by_kind: [(0, 0); 2],
+                recent: Default::default(),
             })
         }
     }
@@ -356,7 +385,22 @@ pub(super) fn line(frames: f64) {
             ..Sums::default()
         },
     );
-    let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
+    let per_ms = spans.ticks_per_ms;
+    let ms = |ticks: u64| ticks as f64 / per_ms / frames;
+    let [graphics, others] = std::mem::take(&mut spans.by_kind);
+    let recent: Vec<String> = spans
+        .recent
+        .iter()
+        .map(|(kind, ms)| format!("{}{ms:.2}", if *kind == 0 { "g" } else { "C" }))
+        .collect();
+    tracing::info!(
+        "the card's time by the title's queue, per frame: graphics {:.2} ms in {:.1} submissions, compute {:.2} ms in {:.1}; the last ones (g graphics, C compute; ms): {}",
+        ms(graphics.1),
+        graphics.0 as f64 / frames,
+        ms(others.1),
+        others.0 as f64 / frames,
+        recent.join(" ")
+    );
     tracing::info!(
         target: "stats",
         submissions = crate::two(s.count as f64 / frames),

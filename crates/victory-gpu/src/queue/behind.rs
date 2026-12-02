@@ -702,6 +702,8 @@ impl Work for Job {
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
+                crate::host::spans::queue_kind(super::queue(queue as This).kind);
+                #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!("RUN submission of {} lists (its thread's)", order.len())
                 });
@@ -713,6 +715,8 @@ impl Work for Job {
             }
             Job::Joined(queue, lists, order, parts, signals) => {
                 let _ = queue;
+                #[cfg(feature = "diagnostics")]
+                crate::host::spans::queue_kind(super::queue(queue as This).kind);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!(
