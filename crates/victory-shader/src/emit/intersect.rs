@@ -58,6 +58,15 @@ enum NodeAt {
 }
 
 /// The ray operands, as floats.
+/// `VICTORY_BVH_MISS=1` (off by default): the node test misses every node. While the
+/// structure builder is off (`VICTORY_BVH_BUILDER=0`) the structures are never built, and a
+/// walk of what lies in their memory costs card time and is not the console's. (The linux
+/// branch's 2a21f5561, after VIctory-NVIDIA 24a479d32 via Victory-United 6e941f35.) Part of
+/// the translation: the shader cache keys on it.
+pub(super) fn bvh_miss() -> bool {
+    crate::envs::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+}
+
 struct Ray {
     extent: V,
     origin: [V; 3],
@@ -207,11 +216,21 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        // With `VICTORY_BVH_MISS=1` every node is missed without being read: a box returns
+        // no child and a triangle the triangle miss, so a walk ends at its first node.
+        let boxes = if bvh_miss() {
+            [self.s.m.i32(crate::bvh::NONE); 4]
+        } else {
+            self.bvh_boxes(at, kind, &ray, sort)
+        };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = if bvh_miss() {
+            crate::bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+        } else {
+            self.bvh_triangle(at, kind, &ray)
+        };
         if self.ray_probe {
             self.ray_probe_triangle(at, [pointer, pointer_high.unwrap_or(zero)], &ray, triangle);
         }
