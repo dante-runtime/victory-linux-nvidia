@@ -119,6 +119,8 @@ mod waterfall_tests;
 mod wave;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(test)]
+mod wave64_reference;
 pub mod write_pages;
 
 use crate::dxbc::{Container, FourCC};

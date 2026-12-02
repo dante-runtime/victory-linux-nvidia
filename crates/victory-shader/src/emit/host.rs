@@ -1137,6 +1137,8 @@ pub enum View<'a> {
     Cube(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A raw buffer UAV that starts with these dwords.
+    RawUavOf(&'a [u32]),
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1398,7 +1400,7 @@ impl Host {
                         );
                         keep.push(tex);
                     }
-                    View::RawUav(_) | View::HalfUav(_) => {
+                    View::RawUav(_) | View::RawUavOf(_) | View::HalfUav(_) => {
                         // (dwords, format, elements, flags)
                         let (n, format, elements, flags) = match *v {
                             View::HalfUav(e) => (
@@ -1410,14 +1412,41 @@ impl Host {
                             View::RawUav(n) => {
                                 (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
                             }
+                            View::RawUavOf(data) => {
+                                let n = data.len() as u32;
+                                (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
+                            }
                             _ => unreachable!(),
                         };
                         let bytes = u64::from(n) * 4;
-                        let b = make(
-                            D3D12_HEAP_TYPE_DEFAULT,
-                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-                            D3D12_RESOURCE_STATE_COMMON,
-                        )?;
+                        let desc = buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                        let b = if let View::RawUavOf(data) = *v {
+                            // In memory the CPU sees, written before the list runs.
+                            let heap = D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_CUSTOM,
+                                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                                ..Default::default()
+                            };
+                            let mut b: Option<ID3D12Resource> = None;
+                            dev.CreateCommittedResource(
+                                &heap,
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut b,
+                            )
+                            .map_err(|e| format!("{e}"))?;
+                            let b = b.ok_or("no buffer")?;
+                            let mut at_cpu = std::ptr::null_mut();
+                            b.Map(0, None, Some(&mut at_cpu)).map_err(|e| format!("{e}"))?;
+                            std::ptr::copy_nonoverlapping(data.as_ptr(), at_cpu.cast::<u32>(), data.len());
+                            b.Unmap(0, None);
+                            b
+                        } else {
+                            make(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON)?
+                        };
                         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
