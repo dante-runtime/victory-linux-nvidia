@@ -357,7 +357,7 @@ pub(crate) const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 
 /// the first frame. What is taken out is the jump each loop takes when its
 /// count reaches 0: the count goes on below it and a stall that ends lets the
 /// game go on; a lost card is still reported by the host. The thread's other
-/// check (300 s for one piece of work, +0x2215bdc) stays.
+/// check goes too ([`FRAME_WATCHDOG_HEARTBEATS`]).
 /// `VICTORY_TITLE_WATCHDOG=1` keeps the title's 30 s.
 pub(crate) const FRAME_WATCHDOG: Site = Site {
     at: 0x2215c6e,
@@ -371,6 +371,20 @@ pub(crate) const FRAME_WATCHDOG_AGAIN: Site = Site {
     what: "the title's frame watchdog's end of its 30 s, in its other loop",
     bytes: &[0xff, 0xcd, 0x74, 0x04, 0x89, 0xe8], // dec ebp; je +4; mov eax, ebp
 };
+
+/// The same thread's second check: a slot of its table of 64 registered
+/// heartbeats older than 300 s (the float at +0x6159e20) also jumps to the
+/// store to address 0 (+0x2215c0c, then +0x2215c35). Found by Sqaarf
+/// (victory-linux-nvidia pull request #12), who found the countdowns' jumps
+/// above first, too.
+pub(crate) const FRAME_WATCHDOG_HEARTBEATS: Site = Site {
+    at: 0x2215bd8,
+    what: "the title's frame watchdog's 300 s heartbeat check",
+    bytes: &[0xc5, 0x78, 0x2e, 0xc7, 0x73, 0x2e], // vucomiss xmm8, xmm7; jae +0x2215c0c
+};
+
+/// What goes at [`FRAME_WATCHDOG_HEARTBEATS`]: the same without the jump.
+pub(crate) const FRAME_WATCHDOG_HEARTBEATS_CODE: [u8; 6] = [0xc5, 0x78, 0x2e, 0xc7, 0x66, 0x90];
 
 /// What goes at [`FRAME_WATCHDOG`]: the same without the jump (a 2-byte `nop`).
 pub(crate) const FRAME_WATCHDOG_CODE: [u8; 6] = [0xff, 0xcd, 0x66, 0x90, 0x89, 0xeb];
@@ -434,6 +448,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
         asked.push((&FRAME_WATCHDOG, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
         asked.push((&FRAME_WATCHDOG_AGAIN, FRAME_WATCHDOG_AGAIN_CODE.to_vec(), "waits on".to_owned()));
+        asked.push((&FRAME_WATCHDOG_HEARTBEATS, FRAME_WATCHDOG_HEARTBEATS_CODE.to_vec(), "waits on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
@@ -460,6 +475,25 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each watchdog site loses its conditional jump and nothing else, and
+    /// the jump went to where the store to address 0 is reached (after
+    /// Sqaarf's test in victory-linux-nvidia #12).
+    #[test]
+    fn the_watchdog_jumps_are_taken_out() {
+        for (site, code, jump, to) in [
+            (&FRAME_WATCHDOG, &FRAME_WATCHDOG_CODE, 2, 0x2215c76),
+            (&FRAME_WATCHDOG_AGAIN, &FRAME_WATCHDOG_AGAIN_CODE, 2, 0x2215d8a),
+            (&FRAME_WATCHDOG_HEARTBEATS, &FRAME_WATCHDOG_HEARTBEATS_CODE, 4, 0x2215c0c),
+        ] {
+            assert!(matches!(site.bytes[jump], 0x74 | 0x73), "{}: a je or jae", site.what);
+            assert_eq!(site.at + jump + 2 + site.bytes[jump + 1] as usize, to, "{}", site.what);
+            assert_eq!(code.len(), site.bytes.len());
+            assert_eq!(code[jump..jump + 2], [0x66, 0x90]);
+            assert_eq!(code[..jump], site.bytes[..jump]);
+            assert_eq!(code[jump + 2..], site.bytes[jump + 2..]);
+        }
+    }
 
     #[test]
     fn switches_parse() {
