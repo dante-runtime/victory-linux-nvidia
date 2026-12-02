@@ -356,8 +356,8 @@ pub(crate) fn skins_for_nothing(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     !this.is_null()
         && pipeline(this).feeds_builder
-        && *ON.get_or_init(|| {
-            std::env::var("VICTORY_SKIP_RT_SKINNING").as_deref() == Ok("1")
+        && crate::ab::pick("VICTORY_SKIP_RT_SKINNING").unwrap_or_else(|| {
+            *ON.get_or_init(|| std::env::var("VICTORY_SKIP_RT_SKINNING").as_deref() == Ok("1"))
         })
         && !builder_runs()
 }

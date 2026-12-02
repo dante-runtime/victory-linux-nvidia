@@ -496,6 +496,8 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (this, planes, plane_parameters);
     called.end();
+    #[cfg(windows)]
+    crate::ab::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK

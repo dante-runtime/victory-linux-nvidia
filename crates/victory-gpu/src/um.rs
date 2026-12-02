@@ -466,10 +466,13 @@ pub(crate) fn mirror_wanted() {
 /// what fits is the platform's dynamic clocks of the bus. Not an answer to it:
 /// it keeps one thread busy.
 pub(crate) fn bus_awake() {
-    let Some(every) = std::env::var("VICTORY_BUS_AWAKE")
+    // One of those that change while the title runs: on is one read after the
+    // other (`crate::ab`).
+    let bit = crate::ab::bit("VICTORY_BUS_AWAKE");
+    let asked = std::env::var("VICTORY_BUS_AWAKE")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-    else {
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let Some(every) = asked.or(bit.map(|_| 0)) else {
         return;
     };
     let Some(at) = own(CELL, true) else {
@@ -479,6 +482,11 @@ pub(crate) fn bus_awake() {
     let started = std::thread::Builder::new().name("bus awake".into()).spawn(move || {
         let mut next = std::time::Instant::now();
         loop {
+            if bit.is_some_and(|bit| !crate::ab::on(bit)) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                next = std::time::Instant::now();
+                continue;
+            }
             // SAFETY: card memory of our own, shown at `at`, never let go.
             std::hint::black_box(unsafe { (at as *const u32).read_volatile() });
             if every > 0 {
