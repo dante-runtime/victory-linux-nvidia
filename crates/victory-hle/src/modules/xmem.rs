@@ -237,15 +237,12 @@ static COMBINED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 /// The write-combined parts of its 32-bit heap, by the protection the title
 /// asks for them with (185 MB reserved as one, then split): 27 MB 0x8404 (its
 /// frame allocator: the descriptor tables and constants of every draw and
-/// dispatch), 1 MB 0x1404, 47 MB 0x2404. The card reads them all the time and
-/// they were in the PC's memory; with `VICTORY_UM_CARVED_CARD=1` they are on
-/// the card. Measured in the city save, interleaved, one exe: frame 45.5 and
-/// 44.7 ms without, 41.7 and 42.6 with 28 MB (0x8404 and 0x1404), 41.5 with
-/// all; no draws dropped more in the steady view. Our processor reads the
-/// records in the 27 MB part for every draw, which in the card's memory takes
-/// a frame to 106 ms: it reads a copy instead
-/// (`victory_gpu::port_descriptors::seen`). The 1 MB part has writers the copy
-/// does not know of: its records are read from the card.
+/// dispatch), 1 MB 0x1404 (more of its view heap), 47 MB 0x2404. The card reads
+/// them all the time and they were in the PC's memory; with
+/// `VICTORY_UM_CARVED_CARD=1` they are on the card. Our processor reads the
+/// records in the first two for every draw, which in the card's memory takes a
+/// frame to 106 ms: it reads a copy instead
+/// (`victory_gpu::port_descriptors::seen`).
 static CARVED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
 
 /// Whether physical pages first mapped in such a part get a pool of their own
@@ -684,8 +681,11 @@ fn carve(base: usize, numbers: &[usize]) {
         };
         table.pages.insert(number, slice);
     }
-    if let Some(0x8404) = carved_as(base) {
+    if let Some(asked @ (0x8404 | 0x1404)) = carved_as(base) {
         victory_gpu::port_descriptors::on_card(base, n * PAGE);
+        if asked == 0x1404 {
+            victory_gpu::port_descriptors::records_only(base, n * PAGE);
+        }
     }
     tracing::info!(
         at = format_args!("{base:#x}"),

@@ -1308,11 +1308,16 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
-            // What is there already is never written.
+            // What is there already is never written (on the card:
+            // `port_descriptors::copy_to_card`).
             let (to, from, n) = (dst as *mut u8, src as *const u8, len as usize);
-            if std::slice::from_raw_parts(to.cast_const(), n) != std::slice::from_raw_parts(from, n)
-            {
-                std::ptr::copy(from, to, n);
+            if !crate::port_descriptors::copy_to_card(to, from, n) {
+                if std::slice::from_raw_parts(to.cast_const(), n)
+                    != std::slice::from_raw_parts(from, n)
+                {
+                    std::ptr::copy(from, to, n);
+                }
+                crate::port_descriptors::copy_shadowed(to, from, n);
             }
         };
         // SAFETY: as above.

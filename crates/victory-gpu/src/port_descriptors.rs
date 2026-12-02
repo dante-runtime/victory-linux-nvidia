@@ -70,8 +70,73 @@ pub fn all_writers_patched() -> bool {
 /// Title memory `[at, at + len)` went to the card: our reads of records there
 /// go to the copy of the heap.
 pub fn on_card(at: usize, len: usize) {
-    ON_CARD[0].store(at as u64, Relaxed);
-    ON_CARD[1].store(len as u64, Release);
+    let (at, len) = (at as u64, len as u64);
+    let (was, had) = (ON_CARD[0].load(Relaxed), ON_CARD[1].load(Relaxed));
+    // The parts follow each other: one range of them. (Made before anything
+    // reads records there.)
+    let (at, len) = if had != 0 && was + had == at {
+        (was, had + len)
+    } else if had != 0 && at + len == was {
+        (at, len + had)
+    } else {
+        (at, len)
+    };
+    ON_CARD[1].store(0, Release);
+    ON_CARD[0].store(at, Release);
+    ON_CARD[1].store(len, Release);
+}
+
+/// The part on the card that holds nothing but records (0x1404; the check run
+/// found no slot there where the copy had a record and the heap had none): its
+/// first byte, its length.
+static RECORDS_ONLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Title memory `[at, at + len)` on the card holds records only.
+pub fn records_only(at: usize, len: usize) {
+    RECORDS_ONLY[0].store(at as u64, Relaxed);
+    RECORDS_ONLY[1].store(len as u64, Release);
+}
+
+/// Copies `n` bytes of records from `from` to `to` if `to` lies on the card
+/// (else false, nothing done): there looking at what is there costs far more
+/// than writing it. In the part that holds records only the copy of the heap
+/// says what is there, and the same bytes are not written again: the card
+/// keeps what it has of them. One writer of a stretch at a time there, so that
+/// the copy and the heap take two writes in the same order.
+pub(crate) unsafe fn copy_to_card(to: *mut u8, from: *const u8, n: usize) -> bool {
+    let at = to as u64;
+    if !lies_on_card(at, n as u64) {
+        return false;
+    }
+    let (start, len) = (RECORDS_ONLY[0].load(Relaxed), RECORDS_ONLY[1].load(Acquire));
+    let shadow = seen(at);
+    if at.wrapping_sub(start) >= len || at - start + n as u64 > len || shadow == at {
+        // SAFETY: the caller's.
+        unsafe { std::ptr::copy(from, to, n) };
+        copy_shadowed(to, from, n);
+        return true;
+    }
+    const STRIPES: usize = 64;
+    static LOCKS: [std::sync::Mutex<()>; STRIPES] = [const { std::sync::Mutex::new(()) }; STRIPES];
+    let _one = LOCKS[(at >> 12) as usize % STRIPES].lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the caller's; the copy has as many bytes there (checked: the
+    // part is whole within the heap).
+    unsafe {
+        let had = std::slice::from_raw_parts(shadow as *const u8, n);
+        if had != std::slice::from_raw_parts(from, n) {
+            std::ptr::copy(from, to, n);
+            std::ptr::copy(from, shadow as *mut u8, n);
+        }
+    }
+    true
+}
+
+/// Whether a byte of `[at, at + len)` lies in title memory that went to the
+/// card as [`on_card`] says.
+pub(crate) fn lies_on_card(at: u64, len: u64) -> bool {
+    let had = ON_CARD[1].load(Acquire);
+    let start = ON_CARD[0].load(Relaxed);
+    had != 0 && at < start + had && at.saturating_add(len) > start
 }
 
 /// Where the bytes at `handle` are read: the copy's, if they lie in the part of
@@ -434,7 +499,7 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
 
 /// The title's copy of `n` bytes from `from` to `to`, made: in the copy of the
 /// heap too. (Bytes out of the heap itself come from the copy.)
-fn copy_shadowed(to: *mut u8, from: *const u8, n: usize) {
+pub(crate) fn copy_shadowed(to: *mut u8, from: *const u8, n: usize) {
     shadowed(to as u64, n as u64, |to, skip, n| {
         let from = seen(from as u64 + skip as u64) as *const u8;
         // SAFETY: what the title just copied; `copy`: the two may overlap.
