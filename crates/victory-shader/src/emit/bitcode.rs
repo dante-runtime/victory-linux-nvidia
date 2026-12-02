@@ -402,6 +402,33 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// Moves what block `b` holds so far (its phis and instructions) to a new block, which
+    /// the branches to `b` now reach, and returns it: `b` stays the block code goes on in,
+    /// with its terminator if it has one (the edges out of it are unchanged), so a loop can
+    /// be put between the two while every handle to `b` still names the place where code
+    /// continues.
+    pub fn split_front(&mut self, b: usize) -> usize {
+        let front = self.new_block();
+        self.blocks[front].phis = std::mem::take(&mut self.blocks[b].phis);
+        self.blocks[front].body = std::mem::take(&mut self.blocks[b].body);
+        let to = |t: usize| if t == b { front } else { t };
+        for blk in &mut self.blocks {
+            blk.term = match blk.term {
+                Some(Term::Br(t)) => Some(Term::Br(to(t))),
+                Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, to(t), to(f))),
+                t => t,
+            };
+        }
+        // phis of `b`'s own successors name it as their way in: `b` still ends the same way
+        // (a shortcut's instruction range moved with the body)
+        for sc in &mut self.shortcuts {
+            if sc.0 == b {
+                sc.0 = front;
+            }
+        }
+        front
+    }
+
     pub(crate) fn finish_shortcuts(&mut self) {
         for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
             let (slow, join) = (self.new_block(), self.new_block());

@@ -529,6 +529,14 @@ pub fn emit_with_retries(
 }
 
 /// Emits a program whose earlier stages already ran.
+/// Whether the two host waves of a console wave in a group of console waves meet each other
+/// alone, through a counter in LDS (`lower::Lower::half_meet`), so that the per-lane branches
+/// around their exchanges can be taken wave-wide ([`widen`]) exactly, before any approximate
+/// form (`VICTORY_PAIR_MEET=0`: off). Part of the translation: the shader cache keys on it.
+pub fn pair_meetings() -> bool {
+    crate::envs::var_os("VICTORY_PAIR_MEET").is_none_or(|v| v != "0")
+}
+
 pub(crate) fn emit(
     c: &Container,
     native: &NativeProgram,
@@ -627,7 +635,23 @@ pub(crate) fn emit(
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
-                // ([`widen`]), at two group barriers per such branch.
+                // ([`widen`]), each console wave's two host waves meeting only each other
+                // ([`pair_meetings`]; group barriers in such branches lost the card, above).
+                // Exact: before anything approximate.
+                let several = matches!(native.io, crate::native::StageIo::Cs(cs)
+                    if cs.threads.iter().product::<u32>() > 32);
+                if several && pair_meetings() {
+                    for base in [forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let again = lower::with_pair_meetings(|| widen(c, native, base, why));
+                        report("wave-wide branches, pair barriers", &again);
+                        if done(&again) {
+                            return again.map(|(shader, _)| shader);
+                        }
+                    }
+                }
             }
             if exact_only {
                 continue;
@@ -722,9 +746,10 @@ pub(crate) fn emit(
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
-/// it translates or a branch cannot be widened. Only where a thread group is one console
-/// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// it translates or a branch cannot be widened. Where a thread group is several console
+/// waves, only with pair barriers ([`pair_meetings`]): with group barriers the waves of a
+/// group would decide differently and a barrier inside such a branch would wait for threads
+/// that never come.
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -739,6 +764,9 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // console waves whose two host waves meet only each other (`pair_meetings`): waves
+        // that decide differently wait for no one
+        crate::native::StageIo::Cs(_) if lower::pair_meetings_on() => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
