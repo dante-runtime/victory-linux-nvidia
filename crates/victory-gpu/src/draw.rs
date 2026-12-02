@@ -3462,6 +3462,16 @@ impl State {
                 };
                 if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    // Looked at again next frame only where the write watch
+                    // answered (0: it did not; no watch covers title memory
+                    // on the card): there the next look asks the watch and
+                    // reads nothing. Without one every look reads the 48
+                    // KiB again, and a texture that changed once was read
+                    // every frame for the rest of the run, from the card's
+                    // memory at 20-45 MB/s (3,000 reads and 4 s of waiting
+                    // per 30 s in a still scene). Such a texture goes on to
+                    // the later looks instead.
+                    let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank => {
                             let wait = BLANK_RECHECK_FRAMES << looks.min(3);
