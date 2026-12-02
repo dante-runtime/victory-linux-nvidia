@@ -674,7 +674,24 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+/// The queue suspended and resumed (newer titles' 0xb8 and 0xc0), as a
+/// title does when the system suspends it (it lost focus, or is
+/// constrained): nothing to stop on the host, where the queue's work is
+/// ours. Said once each. Unanswered, a tester's run logged "method not
+/// implemented ... slot=0xb8" right before it ended. From
+/// victory-linux-nvidia's linux branch (1d3ef82f5).
+extern "system" fn suspend_x(_: This, _: usize) -> HRESULT {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("the title suspended a queue (nothing to stop on the host)"));
+    S_OK
+}
+extern "system" fn resume_x(_: This, _: usize) -> HRESULT {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("the title resumed a queue"));
+    S_OK
+}
+
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -685,6 +702,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (newer: 0xb8)
+    (22, resume_x as *const ()),             // 0xb0 (newer: 0xc0)
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0

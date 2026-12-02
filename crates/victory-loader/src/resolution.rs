@@ -325,6 +325,53 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
+
+/// +0x23cf620, the handler +0x23cf6f7 installs around the wait that follows
+/// it: it decodes and logs the title's error tag ("Unsignaled
+/// CrossQueueBarrier"), then faults on purpose with a store to address 0 at
+/// +0x23cf683. On this layer the wait can pass the title's limit when a frame
+/// is slow, and the title ended. With the store gone the handler logs and
+/// returns, and the wait goes on (`VICTORY_TITLE_WATCHDOG=1` keeps the store).
+/// From victory-linux-nvidia's linux branch (cb5262005).
+pub(crate) const WATCHDOG: Site = Site {
+    at: 0x23cf683,
+    what: "the title's hang handler's store to address 0",
+    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d], // mov dword [0], 4D8BD421h
+};
+
+/// What goes at [`WATCHDOG`]: eleven bytes of no-op (a 9-byte and a 2-byte `nop`).
+pub(crate) const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
+
+/// The title's frame watchdog, the thread at +0x2215a60: it sleeps a second
+/// at a time, counts down from 30 (`mov ebp, 1Eh`, set at the start and again
+/// whenever a frame has come) and, at 0, stores to address 0 (+0x2215c35).
+/// Thirty seconds without a frame ended the game: under a profiler, an API
+/// dump, or a long stall. Both counts become 0x7fffffff: a stall that ends
+/// lets the game go on; a lost card is still reported by the host.
+/// `VICTORY_TITLE_WATCHDOG=1` keeps the title's 30 s. From
+/// victory-linux-nvidia's linux branch (1d3ef82f5).
+pub(crate) const FRAME_WATCHDOG: Site = Site {
+    at: 0x2215acc,
+    what: "the title's frame watchdog's 30 s",
+    bytes: &[0xbd, 0x1e, 0x00, 0x00, 0x00], // mov ebp, 1Eh
+};
+
+/// [`FRAME_WATCHDOG`]'s count set again after a frame came.
+pub(crate) const FRAME_WATCHDOG_AGAIN: Site = Site {
+    at: 0x2215bfd,
+    what: "the title's frame watchdog's 30 s, set again",
+    bytes: &[0xbd, 0x1e, 0x00, 0x00, 0x00], // mov ebp, 1Eh
+};
+
+/// What goes at [`FRAME_WATCHDOG`] and [`FRAME_WATCHDOG_AGAIN`]: `mov ebp, 7FFFFFFFh`.
+pub(crate) const FRAME_WATCHDOG_CODE: [u8; 5] = [0xbd, 0xff, 0xff, 0xff, 0x7f];
+
+/// Whether the title's watchdogs keep their stores to address 0
+/// (`VICTORY_TITLE_WATCHDOG=1`; by default they are taken out).
+pub(crate) fn title_watchdog_kept() -> bool {
+    std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1")
+}
+
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
@@ -343,6 +390,11 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    if !title_watchdog_kept() {
+        asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
+        asked.push((&FRAME_WATCHDOG, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
+        asked.push((&FRAME_WATCHDOG_AGAIN, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
