@@ -331,6 +331,37 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// The title's compute programs that only skin vertices for the structure
+/// builder (the passes it names `bvh_skinning`), by the first 8 bytes of their
+/// BLAKE3, of those that run in the city scene: default, slod ped, rigid,
+/// secondary motion and two ped variants, with velocity. In frames recorded
+/// there (`VICTORY_CARD_TILES`) nothing else binds a range of the 36 MB they
+/// write, and the structure builder that reads it is off with
+/// `VICTORY_BVH_BUILDER=0`; ray walks end at their root there. (Programs that
+/// reach memory by an address they work out themselves are not in that list.)
+#[cfg(windows)]
+const FEEDS_BUILDER: [&str; 6] = [
+    "3cf39f4495b908d0",
+    "e06a21f3cea46973",
+    "8f9eb68d0c6dd5cf",
+    "4518151afe8c6c09",
+    "82a2ad6d07417d36",
+    "904e7a51e3fab26c",
+];
+
+/// Whether a dispatch of `this` is left out with the builder off
+/// (`VICTORY_SKIP_RT_SKINNING=1`; off: they run as on the console).
+#[cfg(windows)]
+pub(crate) fn skins_for_nothing(this: This) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !this.is_null()
+        && pipeline(this).feeds_builder
+        && *ON.get_or_init(|| {
+            std::env::var("VICTORY_SKIP_RT_SKINNING").as_deref() == Ok("1")
+        })
+        && !builder_runs()
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
@@ -445,6 +476,9 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// One of [`FEEDS_BUILDER`].
+    #[cfg(windows)]
+    feeds_builder: bool,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -529,6 +563,8 @@ pub(crate) fn create_native_graphics(
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
+        feeds_builder: false,
+        #[cfg(windows)]
         builder: false,
         native: Some(Box::new(NativeGraphics {
             key,
@@ -750,6 +786,8 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        feeds_builder: matches!(&shaders[..], [s] if FEEDS_BUILDER.contains(&s.hash.as_str())),
+        #[cfg(windows)]
         builder,
         #[cfg(windows)]
         native: None,
@@ -817,6 +855,8 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
+        feeds_builder: false,
+        #[cfg(windows)]
         builder: false,
         native: None,
         shaders: Vec::new(),
