@@ -640,6 +640,10 @@ struct Lower<'a> {
     pair_meet: Option<u32>,
     /// With `pair_meet`: the counters were zeroed in the entry block.
     pair_zeroed: bool,
+    /// With `pair_meet` and `split_lds`: the block in which the last LDS access was a read
+    /// the two host waves met before, with no LDS write since ([`Self::inst`]): a read after
+    /// it needs no meeting of its own.
+    lds_read_run: Option<usize>,
     /// Per IR block, whether every launched lane runs it ([`all_lane_blocks`]);
     /// `None` if the CFG has an indirect exit.
     all_lanes_map: Option<Vec<bool>>,
@@ -2686,6 +2690,7 @@ impl<'a> Lower<'a> {
             exchange,
             pair_meet,
             pair_zeroed: false,
+            lds_read_run: None,
             all_lanes_map,
             maybe_partial_wave,
             clane: None,
@@ -8001,15 +8006,27 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
+        let lds_access = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"));
+        let lds_read = lds_access && name.starts_with("ds_read");
         if self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && lds_access
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
             // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
+            // half wrote is visible, and what it still reads is not overwritten. With pair
+            // barriers, not between two reads in one block with no LDS write between them: the
+            // meeting before the first made the other half's writes visible, and the other
+            // half writes again only past the meeting before its next write, which this half
+            // comes to after both reads.
             let c = self.cur;
-            self.half_meet(c);
+            if !(lds_read && self.pair_meet.is_some() && self.lds_read_run == Some(c)) {
+                self.half_meet(c);
+            }
+            self.lds_read_run = lds_read.then_some(self.cur);
+        } else if lds_access && !lds_read {
+            // (a write with no meeting before it: the next read meets again)
+            self.lds_read_run = None;
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
