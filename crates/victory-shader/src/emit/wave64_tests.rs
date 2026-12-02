@@ -2163,3 +2163,118 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+/// `native` (128 threads, wave64) as two console lanes a thread ([`ir::build_pairs`]), as
+/// `two_lanes_a_thread` lowers the programs it names.
+fn two_lanes(native: &NativeProgram) -> HostShader {
+    let p = ir::build_pairs(&native.code, native.vgprs).expect("ir::build_pairs");
+    let half = NativeProgram { wave64: false, vgprs: 2 * native.vgprs, ..native.clone() };
+    let lanes = structure::structure(&p).expect("structure");
+    let wide: HashSet<usize> = (0..lanes.wave_any.len()).filter(|&b| lanes.wave_any[b].is_some()).collect();
+    let StageIo::Cs(cs) = &native.io else { unreachable!() };
+    let (wave, shader) = lower::with_two_lanes(cs.threads, || lowered_sized(&half, &p, &wide, 32, false))
+        .unwrap_or_else(|e| panic!("lower: {e}"));
+    assert_eq!(wave, Some(32));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// Operations across the lanes of a wave64 program with lanes l >= s0 of each wave in EXEC:
+/// `v_readfirstlane` (lane 0's with none in EXEC), `v_readlane` of lane 63, `v_mbcnt_lo/hi` of
+/// EXEC and `s_bcnt1_i32_b64` of EXEC. 128 threads: two console waves a group.
+#[test]
+fn two_lanes_a_thread_give_the_consoles_operations_across_lanes() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vop3(0x169, 6, v(0), k(3)).to_vec(); // v_mul_lo_u32 v6, v0, 3
+    w.extend([
+        vop2(0x25, 6, k(1), 6),  // v_add_nc_u32 v6, 1, v6
+        vop2(0x1B, 3, k(63), 0), // v_and_b32 v3, 63, v0
+        vop1(0x01, 8, k(0)),     // v_mov_b32 v8, 0
+        vopc(0xC3, 0, 3),        // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x24, 12, VCC),     // s_and_saveexec_b64 s[12:13], vcc
+        vop1(0x02, 14, v(6)),    // v_readfirstlane_b32 s14, v6
+    ]);
+    w.extend(vop3(0x360, 15, v(6), k(63))); // v_readlane_b32 s15, v6, 63
+    w.extend(vop3(0x365, 8, EXEC, k(0))); // v_mbcnt_lo_u32_b32 v8, exec_lo, 0
+    w.extend(vop3(0x366, 8, EXEC + 1, v(8))); // v_mbcnt_hi_u32_b32 v8, exec_hi, v8
+    w.extend([
+        sop1(0x10, 16, EXEC),  // s_bcnt1_i32_b64 s16, exec
+        sop1(0x04, EXEC, 12),  // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 9, 14),     // v_mov_b32 v9, s14
+        vop1(0x01, 10, 15),    // v_mov_b32 v10, s15
+        vop1(0x01, 11, 16),    // v_mov_b32 v11, s16
+    ]);
+    w.extend(stores([9, 10, 8, 11]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    for from in [0u32, 1, 31, 32, 33, 40, 63, 64] {
+        let want: Vec<u32> = (0..128u32)
+            .flat_map(|t| {
+                let (base, lane) = (t & !63, t & 63);
+                let first = if from < 64 { from } else { 0 };
+                [
+                    3 * (base + first) + 1,
+                    3 * (base + 63) + 1,
+                    if lane >= from { lane - from } else { 0 },
+                    64 - from,
+                ]
+            })
+            .collect();
+        let Some(got) = run_lanes(&shader, [from, 0, 0, 0], 512) else { return };
+        eprintln!("lanes from {from} on");
+        same_as_console(&got, &want);
+    }
+}
+
+/// A waterfall loop: each turn takes the first lane's value, runs the lanes that hold it and
+/// leaves them out, while lanes are left. v8 is the turn a lane ran in: lane l holds l % 5 (or
+/// (63 - l) % s1 + 1 with s0), so the turns follow the first lane that holds each value.
+#[test]
+fn two_lanes_a_thread_take_a_waterfall_loop_as_the_console_does() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vec![
+        vop2(0x1B, 3, k(63), 0), // v_and_b32 v3, 63, v0
+        vop2(0x1B, 6, 0, 3),     // v_and_b32 v6, s0, v3 (the value: some bits of the lane)
+        vop2(0x16, 6, 1, 6),     // v_lshrrev_b32 v6, s1, v6
+        vop1(0x01, 8, k(0)),     // v_mov_b32 v8, 0
+        sop1(0x04, 12, EXEC),    // s_mov_b64 s[12:13], exec
+        sop1(0x03, 18, k(0)),    // s_mov_b32 s18, 0
+    ];
+    let head = w.len();
+    w.extend([
+        vop1(0x02, 14, v(6)),                       // v_readfirstlane_b32 s14, v6
+        0x8000_0000 | 2 << 23 | 18 << 16 | k(1) << 8 | 18, // s_add_i32 s18, s18, 1
+        vopc(0xC2, 14, 6),                          // v_cmp_eq_u32 vcc, s14, v6
+        sop1(0x24, 16, VCC),                        // s_and_saveexec_b64 s[16:17], vcc
+        vop1(0x01, 8, 18),                          // v_mov_b32 v8, s18
+        0x8000_0000 | 0x13 << 23 | EXEC << 16 | EXEC << 8 | 16, // s_xor_b64 exec, s[16:17], exec
+    ]);
+    let back = head as i16 - (w.len() as i16 + 1);
+    w.push(sopp(9, back)); // s_cbranch_execnz head
+    w.extend([
+        sop1(0x04, EXEC, 12), // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 9, 18),    // v_mov_b32 v9, s18
+    ]);
+    w.extend(stores([8, 9, 6, 3]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    for (mask, shift) in [(0u32, 0u32), (1, 0), (7, 0), (63, 0), (56, 3), (32, 5), (48, 4)] {
+        let value = |lane: u32| (lane & mask) >> shift;
+        let mut want = Vec::new();
+        for t in 0..128u32 {
+            let lane = t & 63;
+            let mut seen: Vec<u32> = Vec::new();
+            for l in 0..64 {
+                if !seen.contains(&value(l)) {
+                    seen.push(value(l));
+                }
+            }
+            let turn = seen.iter().position(|&x| x == value(lane)).unwrap() as u32 + 1;
+            want.extend([turn, seen.len() as u32, value(lane), lane]);
+        }
+        let Some(got) = run_lanes(&shader, [mask, shift, 0, 0], 512) else { return };
+        eprintln!("mask {mask}, shift {shift}");
+        same_as_console(&got, &want);
+    }
+}

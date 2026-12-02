@@ -117,6 +117,8 @@ fn second(op: &mut Operand, vgprs: u16, mask: bool) -> Option<()> {
             }
             *reg = to as u8;
         }
+        // EXEC named as an operand would be taken for the one the copy runs under (`relabel`).
+        Operand::Scalar { code, dwords } if *code <= EXEC + 1 && *code + *dwords > EXEC => return None,
         Operand::Scalar { code, .. } if mask && *code != NULL => *code += 1,
         // vccz, execz, scc, lds_direct
         Operand::Const(251..=254) => return None,
@@ -138,6 +140,10 @@ fn second_fields(fields: &mut Fields, wide: &Fields, vgprs: u16) -> Option<()> {
                 second(n, vgprs, m)?;
             }
             for (n, w) in [(&mut v.dst, &w.dst), (&mut v.carry, &w.carry)] {
+                // (a compare into EXEC writes the EXEC the copy runs under)
+                if matches!(n, Some(Operand::Scalar { code: EXEC, .. })) {
+                    continue;
+                }
                 if let (Some(n), Some(w)) = (n, w) {
                     let m = is_mask(n, w);
                     second(n, vgprs, m)?;
@@ -221,16 +227,24 @@ fn across(i: &Inst, vgprs: u16, t: [u8; 4], scc: bool, out: &mut Vec<Inst>) -> O
             };
             let dst = v.dst.as_ref()?;
             let (dst2, add2) = (moved(dst)?, moved(add)?);
+            // EXEC named as the mask is not the EXEC the second copy runs under: by way of t0.
+            let mask2 = match mask {
+                Operand::Scalar { code, .. } if *code == EXEC || *code == EXEC + 1 => {
+                    out.push(inst(m, Encoding::Sop1, "s_mov_b32", t0.clone(), vec![mask.clone()])?);
+                    t0
+                }
+                _ => mask.clone(),
+            };
             let below = "v_mbcnt_lo_u32_b32";
             let (first, mut high) = if i.name() == below {
                 (
                     valu(m, Encoding::Vop3, below, dst.clone(), vec![mask.clone(), add.clone()])?,
-                    valu(m, Encoding::Vop3, "v_bcnt_u32_b32", dst2, vec![mask.clone(), add2])?,
+                    valu(m, Encoding::Vop3, "v_bcnt_u32_b32", dst2, vec![mask2, add2])?,
                 )
             } else {
                 (
                     valu(m, Encoding::Vop1, "v_mov_b32", dst.clone(), vec![add.clone()])?,
-                    valu(m, Encoding::Vop3, below, dst2, vec![mask.clone(), add2])?,
+                    valu(m, Encoding::Vop3, below, dst2, vec![mask2, add2])?,
                 )
             };
             under_high(&mut high);
