@@ -348,28 +348,35 @@ pub(crate) const WATCHDOG: Site = Site {
 pub(crate) const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
 
 /// The title's frame watchdog, the thread at +0x2215a60: it sleeps a second
-/// at a time, counts down from 30 (`mov ebp, 1Eh`, set at the start and again
-/// whenever a frame has come) and, at 0, stores to address 0 (+0x2215c35).
-/// Thirty seconds without a frame ended the game: under a profiler, an API
-/// dump, or a long stall. Both counts become 0x7fffffff: a stall that ends
-/// lets the game go on; a lost card is still reported by the host.
-/// `VICTORY_TITLE_WATCHDOG=1` keeps the title's 30 s. From
-/// victory-linux-nvidia's linux branch (1d3ef82f5).
+/// at a time and counts down from 30 while no frame comes; at 0 it stores to
+/// address 0 (+0x2215c35), which ended the game after 30 s without a frame:
+/// under a profiler, an API dump, a frame capture, or a long stall. The count
+/// is set again in seven places of its two loops, and after every frame from
+/// `ebx` (+0x2215c64) or `eax` (+0x2215d78), so writing the count in some of
+/// them (as this did before, and the linux branch's 1d3ef82f5) held only until
+/// the first frame. What is taken out is the jump each loop takes when its
+/// count reaches 0: the count goes on below it and a stall that ends lets the
+/// game go on; a lost card is still reported by the host. The thread's other
+/// check (300 s for one piece of work, +0x2215bdc) stays.
+/// `VICTORY_TITLE_WATCHDOG=1` keeps the title's 30 s.
 pub(crate) const FRAME_WATCHDOG: Site = Site {
-    at: 0x2215acc,
-    what: "the title's frame watchdog's 30 s",
-    bytes: &[0xbd, 0x1e, 0x00, 0x00, 0x00], // mov ebp, 1Eh
+    at: 0x2215c6e,
+    what: "the title's frame watchdog's end of its 30 s",
+    bytes: &[0xff, 0xcd, 0x74, 0x04, 0x89, 0xeb], // dec ebp; je +4; mov ebx, ebp
 };
 
-/// [`FRAME_WATCHDOG`]'s count set again after a frame came.
+/// [`FRAME_WATCHDOG`] in the thread's other loop.
 pub(crate) const FRAME_WATCHDOG_AGAIN: Site = Site {
-    at: 0x2215bfd,
-    what: "the title's frame watchdog's 30 s, set again",
-    bytes: &[0xbd, 0x1e, 0x00, 0x00, 0x00], // mov ebp, 1Eh
+    at: 0x2215d82,
+    what: "the title's frame watchdog's end of its 30 s, in its other loop",
+    bytes: &[0xff, 0xcd, 0x74, 0x04, 0x89, 0xe8], // dec ebp; je +4; mov eax, ebp
 };
 
-/// What goes at [`FRAME_WATCHDOG`] and [`FRAME_WATCHDOG_AGAIN`]: `mov ebp, 7FFFFFFFh`.
-pub(crate) const FRAME_WATCHDOG_CODE: [u8; 5] = [0xbd, 0xff, 0xff, 0xff, 0x7f];
+/// What goes at [`FRAME_WATCHDOG`]: the same without the jump (a 2-byte `nop`).
+pub(crate) const FRAME_WATCHDOG_CODE: [u8; 6] = [0xff, 0xcd, 0x66, 0x90, 0x89, 0xeb];
+
+/// What goes at [`FRAME_WATCHDOG_AGAIN`], likewise.
+pub(crate) const FRAME_WATCHDOG_AGAIN_CODE: [u8; 6] = [0xff, 0xcd, 0x66, 0x90, 0x89, 0xe8];
 
 /// Whether the title's watchdogs keep their stores to address 0
 /// (`VICTORY_TITLE_WATCHDOG=1`; by default they are taken out).
@@ -426,7 +433,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if !title_watchdog_kept() {
         asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
         asked.push((&FRAME_WATCHDOG, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
-        asked.push((&FRAME_WATCHDOG_AGAIN, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
+        asked.push((&FRAME_WATCHDOG_AGAIN, FRAME_WATCHDOG_AGAIN_CODE.to_vec(), "waits on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
