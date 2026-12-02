@@ -1420,6 +1420,26 @@ fn plane_pass() -> Option<&'static PlanePass> {
     .as_ref()
 }
 
+/// Tells the log the name vkd3d-proton and the timing tools know a shader of
+/// ours by (FNV-1 of its bytecode), with the first line of its source that
+/// says something, so that a timed pass can be told from the title's.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tell_label(what: &str, source: &str, code: &[u8]) {
+    let label = code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        h.wrapping_mul(0x100_0000_01b3) ^ u64::from(b)
+    });
+    let source: String = source
+        .lines()
+        .filter(|l| l.starts_with("#define"))
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    tracing::info!("shader of ours {label:016x}: {what}, {source}");
+}
+
 /// Compiles function `entry` of `source` for `target` with the system's
 /// compiler, as the indirect-argument clamp is (`crate::indirect`).
 pub(crate) fn compile(
@@ -1465,6 +1485,9 @@ pub(crate) fn compile(
     let bytes = unsafe {
         std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
     };
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: a literal's name.
+    tell_label(&unsafe { entry.to_string() }.unwrap_or_default(), source, bytes);
     Ok(bytes.to_vec())
 }
 

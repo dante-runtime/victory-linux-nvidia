@@ -397,6 +397,8 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             ..Default::default()
         })?;
         #[cfg(feature = "diagnostics")]
+        crate::host::tell_label("indirect clamp", source, bytes);
+        #[cfg(feature = "diagnostics")]
         crate::host::name(&pso, || crate::replay::play::CLAMP.into());
         Ok(Clamp { root, pso })
     }
@@ -3811,6 +3813,86 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 format!("a batch every {run}")
             };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
+        }
+    }
+
+    /// What one batched pass takes on the card, by the records in it and by
+    /// where its table, the records and the results lie (ignored: a
+    /// measurement). 1,000 passes one after the other with a wait between
+    /// them, less as many empty dispatches with the same waits.
+    #[test]
+    #[ignore]
+    fn batch_pass_parts() {
+        let Some(mut gpu) = WarpHarness::on(false) else {
+            return;
+        };
+        const PASSES: u32 = 1000;
+        let passes = [
+            ("the pass as it is", make_from(&gpu.device, batch::SOURCE).expect("compiles")),
+            ("without its body", {
+                let nothing = "[RootSignature(RS)] [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { \
+                               if (id.x >= jobs.Load(0)) return; dst_args.Store(id.x * 4, id.x); }";
+                let head = batch::SOURCE.split("[RootSignature(RS)]").next().unwrap();
+                make_from(&gpu.device, &format!("{head}\n{nothing}")).expect("compiles")
+            }),
+        ];
+        let sig = gpu.signature(2, 12);
+        let groups: Vec<u32> = vec![1; 2048];
+        let src_shared = dispatch_records(&gpu, &groups, 32);
+        let budget = gpu.default_uav(256);
+        let dst = gpu.default_uav(4 << 20);
+        // SAFETY: live buffers.
+        let budget_gpu = unsafe { budget.GetGPUVirtualAddress() };
+        let (tables, tables_ptr, _) = gpu.shared_buffer(batch::TABLE * u64::from(PASSES));
+        // The same tables and records in the card's own memory.
+        let tables_card = gpu.default_uav(batch::TABLE * u64::from(PASSES));
+        let src_card = gpu.default_uav(64 << 10);
+        for records in [1u32, 8, 40, 64, 256] {
+            for k in 0..PASSES {
+                // SAFETY: mapped tables; nothing runs.
+                let mut t = unsafe {
+                    batch::Table::new(tables_ptr.add((u64::from(k) * batch::TABLE) as usize), 0, [1, 0, 0, 0])
+                };
+                for r in 0..records {
+                    t.place(1, u64::from(r) * 32, 2).unwrap();
+                }
+            }
+            // SAFETY: an open list and live buffers in the common state.
+            unsafe {
+                gpu.list.CopyResource(&tables_card, &tables);
+                gpu.list.CopyBufferRegion(&src_card, 0, &src_shared, 0, 2048 * 32);
+            }
+            gpu.submit_and_wait();
+            for (on_card, places) in [(false, "table and records in shared memory"), (true, "both on the card")] {
+                for (what, pass) in &passes {
+                    let (table, src) = if on_card { (&tables_card, &src_card) } else { (&tables, &src_shared) };
+                    // SAFETY: live buffers.
+                    let (table_gpu, src_gpu) =
+                        unsafe { (table.GetGPUVirtualAddress(), src.GetGPUVirtualAddress()) };
+                    let mut best = f64::MAX;
+                    for _ in 0..8 {
+                        let mut state = D3D12_RESOURCE_STATE_COMMON;
+                        for k in 0..PASSES {
+                            let at = u64::from(k) * batch::TABLE;
+                            batch::record_sized(
+                                pass,
+                                &gpu.list,
+                                &dst,
+                                Around::States(state),
+                                budget_gpu,
+                                [src_gpu; 4],
+                                table_gpu + at,
+                                Some((&sig, table, at)),
+                            );
+                            state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                        }
+                        let t = crate::clock::Instant::now();
+                        gpu.submit_and_wait();
+                        best = best.min(t.elapsed().as_secs_f64() * 1e6 / f64::from(PASSES));
+                    }
+                    println!("{records:3} records, {places}, {what}: {best:.2} us a pass");
+                }
+            }
         }
     }
 }
