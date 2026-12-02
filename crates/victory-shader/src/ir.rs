@@ -325,7 +325,9 @@ fn unspill(
             return Vec::new();
         };
         let fields = inst.fields(wave64);
-        let park = parked(inst, &fields);
+        // (the selector's low bits: five in wave32, six in wave64, as the lane reads and writes)
+        let park = parked(inst, &fields)
+            .map(|(save, r, s, lane)| (save, r, s, lane & if wave64 { 63 } else { 31 }));
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
             if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_some() {
                 eprintln!("WHY-UNSPILL none: effects unknown for {name}");
@@ -1999,6 +2001,24 @@ mod tests {
     use super::*;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn parked_selectors_alias_at_the_guest_wave_width() {
+        let code: Vec<u8> = [
+            0xD761_0007u32, 128 << 9 | 4,  // v_writelane_b32 v7, s4, 0
+            0xD761_0007, 160 << 9 | 5,     // v_writelane_b32 v7, s5, 32
+            0xD760_0006, 128 << 9 | 263,   // v_readlane_b32 s6, v7, 0
+            0xBF81_0000,
+        ].into_iter().flat_map(u32::to_le_bytes).collect();
+        for wave64 in [true, false] {
+            let p = super::build(&code, wave64, 16).unwrap();
+            let insts = &p.blocks[0].insts;
+            assert_eq!(insts[2].name(), "s_mov_b32");
+            let slot = insts[2].reads[0].0;
+            let save = if wave64 { 0 } else { 1 };
+            assert_eq!(insts[2].read(slot), insts[save].write(slot), "wave64={wave64}");
+        }
+    }
 
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
