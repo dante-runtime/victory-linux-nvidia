@@ -307,6 +307,16 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     })
 }
 
+/// The opcode of the scalar instruction `name` in `encoding` (SOP1 or SOP2).
+pub(crate) fn scalar_opcode(encoding: Encoding, name: &str) -> Option<u16> {
+    let table = match encoding {
+        Encoding::Sop2 => opcodes::SOP2,
+        Encoding::Sop1 => opcodes::SOP1,
+        _ => return None,
+    };
+    table.iter().find(|e| e.1 == name).map(|e| e.0)
+}
+
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
     use opcodes as t;
     let (table, op) = match encoding {

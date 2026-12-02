@@ -126,10 +126,23 @@ impl Inst {
     }
 }
 
+#[path = "pairs_ir.rs"]
+mod pairs_ir;
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    build_as(code, wave64, vgprs, false)
+}
+
+/// [`build`] of a wave64 program as a wave32 one whose every lane holds two of the
+/// console's ([`pairs_ir`]).
+pub(crate) fn build_pairs(code: &[u8], vgprs: u16) -> Result<Program, ShaderError> {
+    build_as(code, true, vgprs, true)
+}
+
+fn build_as(code: &[u8], wave64: bool, vgprs: u16, pairs: bool) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -238,6 +251,12 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
         });
     }
     split_irreducible(&mut blocks)?;
+    if pairs {
+        let second = pairs_ir::split(&mut blocks, vgprs)?;
+        let mut p = rename(blocks, false, 2 * vgprs);
+        pairs_ir::relabel(&mut p, &second);
+        return Ok(p);
+    }
 
     Ok(rename(blocks, wave64, vgprs))
 }
