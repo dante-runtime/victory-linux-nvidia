@@ -496,6 +496,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if let Some(shader) = two_lanes_a_thread(&c, &native) {
+        return Ok(shader);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -504,6 +507,75 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let io = io::raise(&p, &native)?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
+}
+
+/// The compute programs run as two console lanes a thread ([`two_lanes_a_thread`]), by the
+/// start of their containers' hashes: the decal heap's defragmenter, whose two console waves
+/// a group are four host waves that meet about 75 times otherwise.
+const TWO_LANES: [&str; 1] = ["02384a60fda6f2d0"];
+
+/// Whether `container` is taken as two console lanes a thread: one of [`TWO_LANES`], or of the
+/// hashes `VICTORY_WAVE_PAIRS=<hash>,...` names instead (`0`: none). Part of the translation:
+/// the shader cache keys on it.
+fn wants_two_lanes(container: &[u8]) -> bool {
+    let hash = blake3::hash(container).to_hex();
+    match crate::envs::var("VICTORY_WAVE_PAIRS") {
+        Ok(list) => list.split(',').any(|h| h.len() >= 8 && hash.starts_with(h.trim())),
+        Err(_) => TWO_LANES.iter().any(|h| hash.starts_with(h)),
+    }
+}
+
+pub(crate) fn two_lanes_on() -> bool {
+    lower::two_lanes().is_some()
+}
+
+/// A console wave64 program on a host of 32-lane waves as a wave32 one of half as many
+/// threads, each of them two lanes of the console's ([`crate::ir::build_pairs`]): a host wave
+/// is a console wave, and no host waves meet. `None` where it does not apply or the program is
+/// refused: the other forms take it.
+fn two_lanes_a_thread(c: &Container, native: &NativeProgram) -> Option<HostShader> {
+    let crate::native::StageIo::Cs(cs) = &native.io else {
+        return None;
+    };
+    let group = cs.threads.iter().product::<u32>();
+    if native.stage != HwStage::Cs
+        || !native.wave64
+        || lower::host_max_wave() != 32
+        || group == 0
+        || group % 64 != 0
+        || !wants_two_lanes(c.bytes)
+    {
+        return None;
+    }
+    let made = || -> Result<(HostShader, Option<u32>), ShaderError> {
+        let p = crate::spill::build_pairs(native)?;
+        let half = NativeProgram { wave64: false, vgprs: 2 * native.vgprs, ..native.clone() };
+        // Every branch on lane masks as the console takes it, the wave together: a thread is
+        // two lanes, which may want to go apart, and EXEC is data in every block.
+        let lanes = structure::structure(&p)?;
+        let wide: std::collections::HashSet<usize> =
+            (0..lanes.wave_any.len()).filter(|&b| lanes.wave_any[b].is_some()).collect();
+        let st = structure::structure_wide(&p, &wide)?;
+        let res = resource::track(&p, &half.layout, half.stage, Some(&st))?;
+        let io = io::raise(&p, &half)?;
+        emit_program(c, &half, &p, &st, &io, &res)
+    };
+    let made = lower::with_two_lanes(cs.threads, made);
+    let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+    match made {
+        Ok((shader, wave)) if wave != Some(64) => {
+            if why {
+                eprintln!("TWO-LANES taken: wave {wave:?}");
+            }
+            Some(shader)
+        }
+        other => {
+            if why {
+                eprintln!("TWO-LANES refused: {:?}", other.map(|(_, wave)| wave));
+            }
+            None
+        }
+    }
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of

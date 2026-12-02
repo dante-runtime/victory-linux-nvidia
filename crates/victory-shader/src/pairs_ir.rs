@@ -13,12 +13,14 @@
 //! the renaming that register is called EXEC in the instructions of the second copy
 //! ([`relabel`]): their values are the high half's.
 //!
-//! What it cannot do exactly it refuses. Not done yet: operations across lanes, LDS
-//! operations that return a value, the thread ids of the second copy.
+//! - an operation across lanes asks each half and puts the answers together (`across`).
+//!
+//! What it cannot do exactly it refuses. Not done here: the thread ids of the second copy
+//! (program inputs, the lowering's).
 
 use super::{Block, EXEC, Exit, Inst, NONE, Program, Reg, VCC, effects, liveness, members, reverse_postorder};
 use crate::ShaderError;
-use crate::gfx10::{self, Encoding, Fields, Instruction, NULL, Operand};
+use crate::gfx10::{self, Encoding, Fields, Instruction, NULL, Operand, Valu};
 
 /// Where the instructions of the second copy are: block and place in it.
 pub(super) type Second = Vec<(usize, usize)>;
@@ -62,7 +64,7 @@ fn scalar(code: u8) -> Operand {
 }
 
 fn inst(like: &Instruction, encoding: Encoding, name: &'static str, dst: Operand, src: Vec<Operand>) -> Option<Inst> {
-    let opcode = gfx10::scalar_opcode(encoding, name)?;
+    let opcode = gfx10::opcode(encoding, name)?;
     let machine = Instruction::new(like.offset, encoding, opcode, like.words.clone());
     let fields = Fields::Sop { dst: Some(dst), src, imm: None };
     made(machine, fields).ok()
@@ -84,6 +86,12 @@ fn made(machine: Instruction, fields: Fields) -> Result<Inst, ShaderError> {
     Ok(Inst { machine, fields, reads: unset(reads), writes: unset(writes) })
 }
 
+fn valu(like: &Instruction, encoding: Encoding, name: &'static str, dst: Operand, src: Vec<Operand>) -> Option<Inst> {
+    let opcode = gfx10::opcode(encoding, name)?;
+    let machine = Instruction::new(like.offset, encoding, opcode, like.words.clone());
+    made(machine, Fields::Valu(Valu { dst: Some(dst), src, ..Default::default() })).ok()
+}
+
 /// EXEC in `i` becomes EXEC_HI: the second copy's.
 fn under_high(i: &mut Inst) {
     for r in i.reads.iter_mut().chain(&mut i.writes) {
@@ -93,9 +101,10 @@ fn under_high(i: &mut Inst) {
     }
 }
 
-/// SCC = whether `lo` or `hi` has a bit set.
-fn either(like: &Instruction, lo: u8, hi: u8) -> Option<Inst> {
-    inst(like, Encoding::Sop2, "s_or_b32", scalar(NULL), vec![scalar(lo), scalar(hi)])
+/// SCC = whether `lo` or `hi` has a bit set. (Written to `to`, which nothing reads: an
+/// operation without a result is no lane-mask operation to `structure`.)
+fn either(like: &Instruction, to: u8, lo: u8, hi: u8) -> Option<Inst> {
+    inst(like, Encoding::Sop2, "s_or_b32", scalar(to), vec![scalar(lo), scalar(hi)])
 }
 
 /// The second copy of vector operand `op`; `mask`: a lane mask, its high half.
@@ -150,6 +159,104 @@ fn second_fields(fields: &mut Fields, wide: &Fields, vgprs: u16) -> Option<()> {
     Some(())
 }
 
+/// Operations across the console wave's lanes: `out` gets what they are made of, and the
+/// places in it of those under EXEC_HI are returned. `t`: four scalars the program does not
+/// use. `scc`: SCC is still wanted after `i`. `None`: refused.
+///
+/// - `v_readfirstlane`: each half's first lane in EXEC; the low half's if it has one, else
+///   the high half's if it has one, else lane 0, as the console reads with EXEC empty.
+/// - `v_readlane` of a constant lane: lanes 32 to 63 are the second copy's.
+/// - `v_mbcnt_lo/hi`: the first copy's lanes lie below 32 and the second's above, where all
+///   of the low half is below them.
+/// - `s_bcnt1_i32_b64`: both halves' counts.
+fn across(i: &Inst, vgprs: u16, t: [u8; 4], scc: bool, out: &mut Vec<Inst>) -> Option<Vec<usize>> {
+    let m = &i.machine;
+    let plain = |v: &Valu| {
+        (v.neg, v.abs, v.neg_hi, v.opsel, v.opsel_hi, v.omod, v.clamp) == (0, 0, 0, 0, 0, 0, false)
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
+            && v.carry.is_none()
+    };
+    let [t0, t1, t2, _] = t.map(scalar);
+    let moved = |op: &Operand| {
+        let mut op = op.clone();
+        second(&mut op, vgprs, false).map(|()| op)
+    };
+    match (i.name(), &i.fields) {
+        ("v_readfirstlane_b32", Fields::Valu(v)) if plain(v) && !scc => {
+            let (dst, src) = (v.dst.clone()?, v.src.first()?);
+            if !matches!(src, Operand::Vector { .. }) || !matches!(dst, Operand::Scalar { .. }) {
+                return None;
+            }
+            out.push(valu(m, Encoding::Vop1, "v_readfirstlane_b32", t0.clone(), vec![src.clone()])?);
+            let mut high = valu(m, Encoding::Vop1, "v_readfirstlane_b32", t1.clone(), vec![moved(src)?])?;
+            under_high(&mut high);
+            let at = out.len();
+            out.push(high);
+            let pick = |dst: &Operand, yes: &Operand, no: &Operand| {
+                inst(m, Encoding::Sop2, "s_cselect_b32", dst.clone(), vec![yes.clone(), no.clone()])
+            };
+            out.push(either(m, t[3], EXEC + 1, EXEC + 1)?);
+            out.push(pick(&t2, &t1, &t0)?);
+            out.push(either(m, t[3], EXEC, EXEC)?);
+            out.push(pick(&dst, &t0, &t2)?);
+            Some(vec![at])
+        }
+        ("v_readlane_b32", Fields::Valu(v)) if plain(v) => {
+            let [src @ Operand::Vector { .. }, Operand::Const(lane @ 128..=191)] = &v.src[..] else {
+                return None;
+            };
+            let (src, lane) = match lane - 128 {
+                k @ 0..=31 => (src.clone(), k),
+                k => (moved(src)?, k - 32),
+            };
+            let mut n = i.clone();
+            n.fields = Fields::Valu(Valu { src: vec![src, Operand::Const(128 + lane)], ..v.clone() });
+            out.push(made(n.machine, n.fields).ok()?);
+            Some(vec![])
+        }
+        ("v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32", Fields::Valu(v)) if plain(v) => {
+            let [mask @ (Operand::Scalar { .. } | Operand::Const(128..=208)), add] = &v.src[..] else {
+                return None;
+            };
+            let dst = v.dst.as_ref()?;
+            let (dst2, add2) = (moved(dst)?, moved(add)?);
+            let below = "v_mbcnt_lo_u32_b32";
+            let (first, mut high) = if i.name() == below {
+                (
+                    valu(m, Encoding::Vop3, below, dst.clone(), vec![mask.clone(), add.clone()])?,
+                    valu(m, Encoding::Vop3, "v_bcnt_u32_b32", dst2, vec![mask.clone(), add2])?,
+                )
+            } else {
+                (
+                    valu(m, Encoding::Vop1, "v_mov_b32", dst.clone(), vec![add.clone()])?,
+                    valu(m, Encoding::Vop3, below, dst2, vec![mask.clone(), add2])?,
+                )
+            };
+            under_high(&mut high);
+            out.push(first);
+            out.push(high);
+            Some(vec![out.len() - 1])
+        }
+        ("s_bcnt1_i32_b64", Fields::Sop { dst: Some(dst), src, .. }) => {
+            let src = src.first()?;
+            let count = |dst: &Operand, high| {
+                inst(m, Encoding::Sop1, "s_bcnt1_i32_b32", dst.clone(), vec![half(src, high)?])
+            };
+            out.push(count(&t0, false)?);
+            out.push(count(&t1, true)?);
+            out.push(inst(m, Encoding::Sop2, "s_add_i32", dst.clone(), vec![t0, t1])?);
+            // SCC: the count is not 0
+            let opcode = gfx10::opcode(Encoding::Sopc, "s_cmp_lg_u32")?;
+            let machine = Instruction::new(m.offset, Encoding::Sopc, opcode, m.words.clone());
+            let fields = Fields::Sop { dst: None, src: vec![dst.clone(), Operand::Const(128)], imm: None };
+            out.push(made(machine, fields).ok()?);
+            Some(vec![])
+        }
+        _ => None,
+    }
+}
+
 /// Whether the vector instruction can be there once for each copy with nothing between them.
 fn twice(i: &Inst) -> bool {
     let name = i.name();
@@ -159,7 +266,11 @@ fn twice(i: &Inst) -> bool {
                 && !name.contains("lane")
                 && !["v_mbcnt", "v_movrel", "v_swaprel", "v_perm", "v_interp"].iter().any(|n| name.starts_with(n))
         }
-        Fields::Ds { gds: false, .. } => ["ds_read", "ds_write"].iter().any(|n| name.starts_with(n)),
+        // (An atomic is each lane's own, the first copy's lanes before the second's.)
+        Fields::Ds { gds: false, .. } => {
+            !["ds_append", "ds_consume", "ds_swizzle", "ds_nop", "ds_ordered", "ds_gws"].iter().any(|n| name.starts_with(n))
+                && !name.contains("permute")
+        }
         Fields::Buffer { lds: false, tfe: false, .. } => !name.contains("atomic"),
         _ => false,
     }
@@ -172,13 +283,43 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
     }
     let order = reverse_postorder(blocks);
     let (_, live_out) = liveness(blocks, &order);
+    // Scalars the program does not name, for `across`.
+    let mut used = [false; 256];
+    for (reg, _) in blocks.iter().flat_map(|b| &b.insts).flat_map(|i| i.reads.iter().chain(&i.writes)) {
+        if let Reg::S(c) = reg {
+            used[usize::from(*c)] = true;
+        }
+    }
+    let mut free = (108..=123u8).chain(super::PARKED..=254).filter(|&c| !used[usize::from(c)]);
+    let (Some(a), Some(b), Some(c), Some(d)) = (free.next(), free.next(), free.next(), free.next()) else {
+        return Err(ShaderError::Unsupported { offset: 0, what: "no free scalars for two copies" });
+    };
+    let spare = [a, b, c, d];
     let mut at = Second::new();
     for (b, block) in blocks.iter_mut().enumerate() {
-        let scc_live = members(&live_out[b]).any(|r| r == Reg::Scc);
+        // Whether SCC is wanted after each instruction.
+        let mut wanted = members(&live_out[b]).any(|r| r == Reg::Scc);
+        let mut scc_after = vec![false; block.insts.len()];
+        for (n, i) in block.insts.iter().enumerate().rev() {
+            scc_after[n] = wanted;
+            if i.writes.iter().any(|w| w.0 == Reg::Scc) {
+                wanted = false;
+            }
+            if i.reads.iter().any(|r| r.0 == Reg::Scc) {
+                wanted = true;
+            }
+        }
         let mut out: Vec<Inst> = Vec::with_capacity(2 * block.insts.len());
-        for i in std::mem::take(&mut block.insts) {
+        for (n, i) in std::mem::take(&mut block.insts).into_iter().enumerate() {
             let no = refuse(&i);
             let name = i.name();
+            let scc_live = scc_after[n];
+            let start = out.len();
+            if let Some(high) = across(&i, vgprs, spare, scc_live, &mut out) {
+                at.extend(high.into_iter().map(|n| (b, n)));
+                continue;
+            }
+            out.truncate(start);
             match &i.fields {
                 Fields::Sop { dst, src, .. } if name.ends_with("_b64") => {
                     let narrow = format!("{}_b32", name.trim_end_matches("_b64"));
@@ -191,7 +332,7 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
                         return Err(no);
                     }
                     let encoding = i.machine.encoding;
-                    let op = gfx10::scalar_opcode(encoding, &narrow).ok_or_else(|| refuse(&i))?;
+                    let op = gfx10::opcode(encoding, &narrow).ok_or_else(|| refuse(&i))?;
                     let dst = dst.as_ref().ok_or_else(|| refuse(&i))?;
                     for high in [false, true] {
                         let h = |o: &Operand| half(o, high).ok_or_else(|| refuse(&i));
@@ -215,7 +356,7 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
                             Operand::Scalar { code, .. } if code != NULL => (code, code + 1),
                             _ => return Err(no),
                         };
-                        out.push(either(&i.machine, lo, hi).ok_or(no)?);
+                        out.push(either(&i.machine, spare[3], lo, hi).ok_or(no)?);
                     }
                 }
                 Fields::Sopp { .. } if name.starts_with("s_cbranch_exec") || name.starts_with("s_cbranch_vcc") => {
@@ -227,8 +368,16 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
                         }
                         return Err(no);
                     }
-                    let lo = if name.contains("exec") { EXEC } else { VCC };
-                    out.push(either(&i.machine, lo, lo + 1).ok_or_else(|| refuse(&i))?);
+                    if name.contains("exec") {
+                        out.push(either(&i.machine, spare[3], EXEC, EXEC + 1).ok_or_else(|| refuse(&i))?);
+                    } else {
+                        // (of the lanes in EXEC, as `structure` reads VCC where it branches)
+                        for (n, t) in [(0, spare[0]), (1, spare[1])] {
+                            let and = inst(&i.machine, Encoding::Sop2, "s_and_b32", scalar(t), vec![scalar(VCC + n), scalar(EXEC + n)]);
+                            out.push(and.ok_or_else(|| refuse(&i))?);
+                        }
+                        out.push(either(&i.machine, spare[3], spare[0], spare[1]).ok_or_else(|| refuse(&i))?);
+                    }
                     // s_cbranch_scc0 (4) and s_cbranch_scc1 (5)
                     let op = if name.ends_with("nz") { 5 } else { 4 };
                     let machine = Instruction::new(i.machine.offset, Encoding::Sopp, op, i.machine.words.clone());
@@ -262,6 +411,17 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
                     }
                     return Err(no);
                 }
+            }
+        }
+        if b == 0 {
+            // Every lane of a console wave is in EXEC at the start (its groups are whole waves):
+            // EXEC_HI is the entry's too.
+            let like = out.first().map(|i| i.machine.clone());
+            if let Some(like) = like {
+                let start = inst(&like, Encoding::Sop1, "s_mov_b32", scalar(EXEC + 1), vec![scalar(EXEC)]);
+                let start = start.ok_or(ShaderError::Unsupported { offset: 0, what: "the entry's EXEC_HI" })?;
+                out.insert(0, start);
+                at.iter_mut().filter(|p| p.0 == 0).for_each(|p| p.1 += 1);
             }
         }
         block.insts = out;
@@ -307,7 +467,7 @@ mod tests {
         assert_eq!(
             names(&p, 0),
             [
-                "v_cmp_gt_u32", "v_cmp_gt_u32", "s_and_saveexec_b32", "s_and_saveexec_b32", "s_or_b32", "s_or_b32",
+                "s_mov_b32", "v_cmp_gt_u32", "v_cmp_gt_u32", "s_and_saveexec_b32", "s_and_saveexec_b32", "s_or_b32", "s_or_b32",
                 "s_cbranch_scc0",
             ]
         );
@@ -318,11 +478,11 @@ mod tests {
         // each under what its half of the saveexec left in EXEC
         let exec = |i: &Inst| i.read(Reg::S(EXEC)).unwrap();
         assert_ne!(exec(first), exec(second));
-        assert_eq!(exec(first), p.blocks[0].insts[2].write(Reg::S(EXEC)).unwrap());
-        assert_eq!(exec(second), p.blocks[0].insts[3].write(Reg::S(EXEC)).unwrap());
+        assert_eq!(exec(first), p.blocks[0].insts[3].write(Reg::S(EXEC)).unwrap());
+        assert_eq!(exec(second), p.blocks[0].insts[4].write(Reg::S(EXEC)).unwrap());
         // the compares ask v0 and the second copy's v0
-        assert!(p.blocks[0].insts[0].read(Reg::V(0)).is_some());
-        assert!(p.blocks[0].insts[1].read(Reg::V(8)).is_some());
+        assert!(p.blocks[0].insts[1].read(Reg::V(0)).is_some());
+        assert!(p.blocks[0].insts[2].read(Reg::V(8)).is_some());
     }
 
     #[test]

@@ -1975,6 +1975,26 @@ pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// Set by [`with_two_lanes`]: the console's thread group.
+    static TWO_LANES: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` with the program it lowers split into two console lanes a thread
+/// ([`crate::ir::build_pairs`]): the console's group of `threads` runs as a host group of
+/// half as many threads, whose thread t of a host wave holds console lanes t and t + 32.
+pub(super) fn with_two_lanes<R>(threads: [u32; 3], f: impl FnOnce() -> R) -> R {
+    let was = TWO_LANES.replace(Some(threads));
+    let r = f();
+    TWO_LANES.set(was);
+    r
+}
+
+/// The console's thread group under [`with_two_lanes`].
+pub(crate) fn two_lanes() -> Option<[u32; 3]> {
+    TWO_LANES.get()
+}
+
 /// Whether [`with_pair_meetings`] is in effect on this thread.
 pub(super) fn pair_meetings_on() -> bool {
     PAIR_MEETINGS.get()
@@ -2375,7 +2395,10 @@ impl<'a> Lower<'a> {
         let all_lanes_map = all_lane_blocks(x.st);
         let mut maybe_partial_wave = false;
         if let StageIo::Cs(cs) = x.native.io {
-            s.threads = Some(cs.threads);
+            s.threads = Some(match two_lanes() {
+                Some(t) => [t.iter().product::<u32>() / 2, 1, 1],
+                None => cs.threads,
+            });
             s.lds_dwords = cs.lds_bytes() / 4;
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
@@ -2404,8 +2427,10 @@ impl<'a> Lower<'a> {
                 || lane_constant_masks(p, x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
+            // (thread ids are made of the host wave's lanes)
+            console_lanes |= two_lanes().is_some();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
+            let group = s.threads.unwrap_or(cs.threads).iter().product::<u32>();
             maybe_partial_wave = group % wave != 0;
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
@@ -3638,6 +3663,7 @@ impl<'a> Lower<'a> {
                     .op(self.s.entry, "coverage.i32", Attr::ReadNone, i32t, 91, &[]);
                 return Val::I32(v);
             }
+            Input::ThreadIdInGroup(c) if two_lanes().is_some() => return self.thread_id_of(c & 3, c >> 2),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return self.group_info(),
@@ -7072,6 +7098,9 @@ impl<'a> Lower<'a> {
     /// AMD's ACO reads it: `& 0x3f`, `s_bfe_u32 x, 6 | 6 << 16`). Made from
     /// the console's flat thread index and wave size.
     fn group_info(&mut self) -> Val {
+        if two_lanes().is_some() {
+            return Val::Missing("the thread-group info SGPR with two lanes a thread");
+        }
         let Some([x, y, z]) = self.s.threads else {
             return Val::Missing("the thread-group info SGPR");
         };
@@ -7101,6 +7130,35 @@ impl<'a> Lower<'a> {
         let wave = self.s.m.bin(e, Bin::UDiv, flat, lk);
         let wave = self.s.m.bin(e, Bin::Shl, wave, k6);
         Val::I32(self.s.m.bin(e, Bin::Or, wave, wk))
+    }
+
+    /// With [`two_lanes`]: coordinate `c` in the group of the console thread `copy` (0, 1)
+    /// of this host thread. Host waves are console waves; the threads are relabelled as in
+    /// [`Self::thread_id`], so that the host lane is the console's lane of its half.
+    fn thread_id_of(&mut self, c: u8, copy: u8) -> Val {
+        let Some([x, y, _]) = two_lanes() else {
+            return Val::Missing("a second copy's thread id");
+        };
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (five, six) = (self.s.m.i32(5), self.s.m.i32(6));
+        let wave = self.s.m.bin(e, Bin::LShr, first, five);
+        let base = self.s.m.bin(e, Bin::Shl, wave, six);
+        let lane = self.entry_lane_index();
+        let half = self.s.m.i32(32 * u32::from(copy));
+        let lane = self.s.m.bin(e, Bin::Add, lane, half);
+        let f = self.s.m.bin(e, Bin::Add, base, lane);
+        let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
+        Val::I32(match c {
+            0 => self.s.m.bin(e, Bin::URem, f, xk),
+            1 => {
+                let t = self.s.m.bin(e, Bin::UDiv, f, xk);
+                self.s.m.bin(e, Bin::URem, t, yk)
+            }
+            _ => self.s.m.bin(e, Bin::UDiv, f, xy),
+        })
     }
 
     fn thread_id(&mut self, c: u8) -> Val {

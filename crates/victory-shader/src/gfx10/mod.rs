@@ -307,11 +307,14 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     })
 }
 
-/// The opcode of the scalar instruction `name` in `encoding` (SOP1 or SOP2).
-pub(crate) fn scalar_opcode(encoding: Encoding, name: &str) -> Option<u16> {
+/// The opcode of instruction `name` in `encoding` (the scalar ones, VOP1 and VOP3's own).
+pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
     let table = match encoding {
         Encoding::Sop2 => opcodes::SOP2,
         Encoding::Sop1 => opcodes::SOP1,
+        Encoding::Sopc => opcodes::SOPC,
+        Encoding::Vop1 => opcodes::VOP1,
+        Encoding::Vop3 => opcodes::VOP3,
         _ => return None,
     };
     table.iter().find(|e| e.1 == name).map(|e| e.0)

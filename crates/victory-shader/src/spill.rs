@@ -32,6 +32,14 @@ pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     Ok(p)
 }
 
+/// [`build`] as a wave32 program of two console lanes a thread ([`ir::build_pairs`]).
+pub fn build_pairs(native: &NativeProgram) -> Result<Program, ShaderError> {
+    if is_spilled(native) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "two lanes a thread with spilled root parameters" });
+    }
+    ir::build_pairs(&native.patched_code(), native.vgprs)
+}
+
 /// Whether `native` is a compute program that keeps its root parameters in
 /// a spilled user-data table (see the module): the entries no register
 /// holds, as (first user-data index, dwords), if the table starts at index

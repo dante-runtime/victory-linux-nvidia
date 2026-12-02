@@ -234,6 +234,12 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             let mut loaded: Vec<(Reg, Input)> = (0..cs.thread_id_vgprs())
                 .map(|c| (Reg::V(c), Input::ThreadIdInGroup(c)))
                 .collect();
+            // Two console lanes a thread: the second copy's VGPRs follow the first's, and its
+            // ids are marked by bit 2 (`Lower::thread_id_of`).
+            if crate::emit::two_lanes_on() {
+                let vgprs = (native.vgprs / 2) as u8;
+                loaded.extend((0..cs.thread_id_vgprs()).map(|c| (Reg::V(vgprs + c), Input::ThreadIdInGroup(c | 4))));
+            }
             for (c, s) in ids.into_iter().enumerate() {
                 if let Some(s) = s {
                     loaded.push((Reg::S(s), Input::GroupId(c as u8)));
