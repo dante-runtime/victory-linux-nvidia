@@ -325,6 +325,8 @@ fn adopt_now(start: u64, count: u32) -> bool {
         "renderer port 2: the title's view heap's slots are told by its record stores and our calls, not looked for on its pages"
     );
     drop(adopted);
+    static AWAKE: std::sync::Once = std::sync::Once::new();
+    AWAKE.call_once(crate::um::bus_awake);
     true
 }
 

@@ -451,6 +451,47 @@ pub(crate) fn mirror_wanted() {
     }
 }
 
+/// `VICTORY_BUS_AWAKE=<microseconds>` (off): a thread that reads a word of the
+/// card's memory every so many microseconds, 0 for one after the other.
+///
+/// The card reads the title's memory in the PC's (some 250 MiB a frame in the
+/// city). Where the processor has little to send or ask for, those reads take
+/// longer. City save, RTX 5070 and Ryzen 5 7600X, hardware counters at 10 kHz:
+/// the card issues the same instructions in a frame, the shader units are
+/// active 9 % less, and the frame goes from 46.4 to 42.3 ms with a read after
+/// the other (0); a read every 3 or 10 microseconds changes nothing (46.4,
+/// 46.0): it has to be one in flight all the time. A second run
+/// with 0 gave 44.5, a third stood still while the title loaded (cause not
+/// known: do not turn it on by default). Why it helps is not known either;
+/// what fits is the platform's dynamic clocks of the bus. Not an answer to it:
+/// it keeps one thread busy.
+pub(crate) fn bus_awake() {
+    let Some(every) = std::env::var("VICTORY_BUS_AWAKE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    else {
+        return;
+    };
+    let Some(at) = own(CELL, true) else {
+        tracing::warn!("VICTORY_BUS_AWAKE: no card memory to read");
+        return;
+    };
+    let started = std::thread::Builder::new().name("bus awake".into()).spawn(move || {
+        let mut next = std::time::Instant::now();
+        loop {
+            // SAFETY: card memory of our own, shown at `at`, never let go.
+            std::hint::black_box(unsafe { (at as *const u32).read_volatile() });
+            if every > 0 {
+                next += std::time::Duration::from_micros(every);
+                while std::time::Instant::now() < next {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    });
+    tracing::info!(every_us = every, started = started.is_ok(), "the bus to the card is kept awake");
+}
+
 pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const REACH: usize = 0xE000_0000;
