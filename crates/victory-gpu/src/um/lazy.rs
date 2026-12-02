@@ -628,6 +628,73 @@ fn make(entry: u64, base: usize) -> bool {
     true
 }
 
+/// Pages of one pool just bound at `[at, at + len)`, one after the other, made
+/// the title's to touch in one mapping: a page of the card's memory that is
+/// made alone takes a handle of the driver's of its own, and there are only so
+/// many. False if they are not all of that kind (they stay as they were).
+pub fn make_whole(at: usize, len: usize) -> bool {
+    if !aligned(at, len) || len == 0 || !ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let first = at >> 16;
+    let was: Vec<u64> = (first..first + (len >> 16)).map(lock).collect();
+    let back = |was: &[u64]| {
+        for (k, &e) in was.iter().enumerate() {
+            unlock(first + k, e);
+        }
+        false
+    };
+    let pool = |e: u64| (e >> POOL) as usize & (POOLS - 1);
+    let alike = was.iter().enumerate().all(|(k, &e)| {
+        e & (BOUND | REAL | EAGER) == BOUND
+            && e & SEEN == was[0] & SEEN
+            && pool(e) == pool(was[0])
+            && e >> INDEX == (was[0] >> INDEX) + k as u64
+    });
+    if !alike {
+        return back(&was);
+    }
+    let memory = get().and_then(|um| {
+        let state = um.state();
+        let pool = state.pools.get(pool(was[0]))?.as_ref()?;
+        Some((um, pool.memory))
+    });
+    let Some((um, memory)) = memory else {
+        return back(&was);
+    };
+    let release = |n: usize| {
+        for k in 0..n {
+            unsafe {
+                mem::VirtualFree(
+                    (at + k * K64) as *mut c_void,
+                    K64,
+                    mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+        }
+    };
+    for k in 0..was.len() {
+        if !reserve(at + k * K64) {
+            release(k);
+            return back(&was);
+        }
+    }
+    let protection = READ_WRITE | if was[0] & SEEN == 0 { HIDDEN } else { 0 };
+    if !um.show_as(memory, (was[0] >> INDEX) * K64 as u64, len, at, protection) {
+        release(was.len());
+        return back(&was);
+    }
+    for (k, &e) in was.iter().enumerate() {
+        let mut old = 0;
+        unsafe {
+            mem::VirtualProtect((at + k * K64) as *const c_void, K64, mem::PAGE_READWRITE, &mut old)
+        };
+        unlock(first + k, e | REAL);
+    }
+    count(NOW_REAL, was.len() as u64);
+    true
+}
+
 pub(crate) fn materialize(at: usize) -> bool {
     if at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
         return false;

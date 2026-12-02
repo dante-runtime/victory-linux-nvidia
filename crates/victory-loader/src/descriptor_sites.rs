@@ -139,7 +139,11 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     out.extend((marks as u64).to_le_bytes());
     out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
     out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
-    out.extend([0x73, 0x18]); // jae past the marks
+    out.extend([0x73, 0x26]); // jae past the marks
+    out.extend([0x48, 0x8b, 0x4a, 0x20]); // mov rcx, [rdx+32]: the copy of the heap
+    out.extend([0x48, 0x85, 0xc9]); // test rcx, rcx
+    out.extend([0x74, 0x05]); // jz past its store
+    out.extend([0xc5, 0xfc, 0x11, 0x04, 0x01]); // vmovups [rcx+rax], ymm0
     out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the slot
     out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
     out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
@@ -319,6 +323,13 @@ fn copy_128_stub(at: usize, to: usize, marks: usize, len: usize) -> Option<Vec<u
     out.extend([0x48, 0x3b, 0x4a, 0x08]); // cmp rcx, [rdx+8]
     let skip_b = out.len();
     out.extend([0x77, 0x00]); // ja past the marks
+    out.extend([0x48, 0x8b, 0x4a, 0x20]); // mov rcx, [rdx+32]: the copy of the heap
+    out.extend([0x48, 0x85, 0xc9]); // test rcx, rcx
+    out.extend([0x74, 0x17]); // jz past its stores
+    out.extend([0xc5, 0xfc, 0x11, 0x5c, 0x01, 0x60]); // vmovups [rcx+rax+60h], ymm3
+    out.extend([0xc5, 0xfc, 0x11, 0x54, 0x01, 0x40]); // vmovups [rcx+rax+40h], ymm2
+    out.extend([0xc5, 0xfc, 0x11, 0x4c, 0x01, 0x20]); // vmovups [rcx+rax+20h], ymm1
+    out.extend([0xc5, 0xfc, 0x11, 0x04, 0x01]); // vmovups [rcx+rax], ymm0
     out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the first slot
     out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
     out.extend([0xc7, 0x04, 0x01, 0x01, 0x01, 0x01, 0x01]); // mov dword [rcx+rax], 01010101h: four slots
@@ -543,6 +554,7 @@ mod tests {
         len: u64,
         slots: *mut u8,
         chunks: *mut u8,
+        shadow: *mut u8,
     }
 
     /// Each site's window in code of a test's, twice, one copy hooked, both
@@ -624,11 +636,13 @@ mod tests {
                 let scratch = [0u8; 64];
                 let (mut slots, mut chunks) =
                     (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
+                let mut shadow = vec![0u8; 0x8000];
                 let marks = Box::new(Marks {
                     start: heap as u64 + 0x2000,
                     len: 0x8000,
                     slots: slots.as_mut_ptr(),
                     chunks: chunks.as_mut_ptr(),
+                    shadow: shadow.as_mut_ptr(),
                 });
                 let mine = [Site {
                     window: 0x1100,
@@ -667,13 +681,21 @@ mod tests {
                 assert_eq!(slots[slot], 1);
                 assert_eq!(slots.iter().filter(|&&b| b != 0).count(), 1);
                 assert_eq!(chunks[slot / 128], 1);
+                assert_eq!(&shadow[slot * 32..][..32], &record, "the copy of the heap");
+                assert!(shadow.iter().enumerate().all(|(i, &b)| i / 32 == slot || b == 0));
+                shadow.fill(0);
                 // Before the heap: stored, not marked.
                 slots.fill(0);
                 chunks.fill(0);
                 let below = heap.add(0x1000);
                 hooked(0x20, below, record.as_ptr(), scratch.as_ptr().cast_mut());
                 assert_eq!(std::slice::from_raw_parts(below.add(0x20), 32), &record);
-                assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
+                assert!(slots.iter().chain(&chunks).chain(&shadow).all(|&b| b == 0));
+                // No copy: marked all the same.
+                let mut marks = marks;
+                marks.shadow = std::ptr::null_mut();
+                hooked(0x60, table, record.as_ptr(), scratch.as_ptr().cast_mut());
+                assert_eq!(slots[slot], 1);
                 drop(marks);
             }
         }
@@ -722,11 +744,13 @@ mod tests {
                 PAGE_EXECUTE_READWRITE,
             ) as *mut u8;
             let (mut slots, mut chunks) = (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
+            let mut shadow = vec![0u8; 0x8000];
             let marks = Box::new(Marks {
                 start: heap as u64 + 0x2000,
                 len: 0x8000,
                 slots: slots.as_mut_ptr(),
                 chunks: chunks.as_mut_ptr(),
+                shadow: shadow.as_mut_ptr(),
             });
             let site = Site {
                 window: 0x1100,
@@ -763,6 +787,9 @@ mod tests {
             assert_eq!(&slots[125..131], &[0, 1, 1, 1, 1, 0]);
             assert_eq!(slots.iter().filter(|&&b| b != 0).count(), 4);
             assert_eq!(&chunks[..2], &[1, 1]);
+            assert_eq!(&shadow[126 * 32..][..128], &records, "the copy of the heap");
+            assert!(shadow[..126 * 32].iter().chain(&shadow[130 * 32..]).all(|&b| b == 0));
+            shadow.fill(0);
             // Before the heap, and over its end: stored, not marked.
             slots.fill(0);
             chunks.fill(0);
@@ -770,7 +797,7 @@ mod tests {
                 hooked(outside, records.as_ptr(), 1);
                 assert_eq!(std::slice::from_raw_parts(outside, 128), &records);
             }
-            assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
+            assert!(slots.iter().chain(&chunks).chain(&shadow).all(|&b| b == 0));
             drop(marks);
         }
     }

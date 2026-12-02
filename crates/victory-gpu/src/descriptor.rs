@@ -1080,6 +1080,7 @@ fn record(handle: u64, view: View) {
 #[cfg(windows)]
 pub(crate) fn put_record(handle: u64, words: [u32; 4]) {
     unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+    crate::port_descriptors::record_written(handle, &words);
 }
 
 #[cfg(windows)]
@@ -1198,6 +1199,9 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
+    #[cfg(windows)]
+    let [tag, i, generation, _] = crate::port_descriptors::words(handle);
+    #[cfg(not(windows))]
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     if tag != VIEW_TAG {
@@ -1209,7 +1213,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 #[cfg(windows)]
 pub(crate) fn checked_view(handle: u64) -> Option<View> {
     let mut bytes = [0; 12];
-    if !crate::host::read_into(handle as *const u8, &mut bytes) {
+    if !crate::host::read_into(crate::port_descriptors::seen(handle) as *const u8, &mut bytes) {
         return None;
     }
     let [tag, index, generation] =

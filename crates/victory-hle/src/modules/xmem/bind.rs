@@ -46,10 +46,17 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         }
         return gone;
     };
-    first.section.settle(base);
+    first.section.settle(base, first.index, ops.len());
     match victory_gpu::um::lazy::bind(first.section.um, (first.index * PAGE) as u64, len, base) {
         Some(true) => {}
         _ => return false,
+    }
+    if first.section.carved && !victory_gpu::um::lazy::make_whole(base, len) {
+        tracing::warn!(
+            at = format_args!("{base:#x}"),
+            len,
+            "pages on the card not made whole: one at a time as the title touches them"
+        );
     }
     for op in ops {
         let s = op.slice.as_ref().unwrap();

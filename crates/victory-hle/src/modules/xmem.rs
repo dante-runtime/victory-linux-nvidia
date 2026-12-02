@@ -105,6 +105,13 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            note_protection(asked, kind, flags, base as usize, size);
+            if carved_to_card() && parts_to_card().contains(&asked) {
+                CARVED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(base as usize, (size, asked));
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -226,6 +233,57 @@ static BACKED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new()
 /// The title's reservations for physical pages that it asked for as
 /// write-combined: base and bytes.
 static COMBINED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// The write-combined parts of its 32-bit heap, by the protection the title
+/// asks for them with (185 MB reserved as one, then split): 27 MB 0x8404 (its
+/// frame allocator: the descriptor tables and constants of every draw and
+/// dispatch), 1 MB 0x1404, 47 MB 0x2404. The card reads them all the time and
+/// they were in the PC's memory; with `VICTORY_UM_CARVED_CARD=1` they are on
+/// the card. Measured in the city save, interleaved, one exe: frame 45.5 and
+/// 44.7 ms without, 41.7 and 42.6 with 28 MB (0x8404 and 0x1404), 41.5 with
+/// all; no draws dropped more in the steady view. Our processor reads the
+/// records in the 27 MB part for every draw, which in the card's memory takes
+/// a frame to 106 ms: it reads a copy instead
+/// (`victory_gpu::port_descriptors::seen`). The 1 MB part has writers the copy
+/// does not know of: its records are read from the card.
+static CARVED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// Whether physical pages first mapped in such a part get a pool of their own
+/// on the card (`VICTORY_UM_CARVED_CARD=1`; off).
+fn parts_to_card() -> &'static [u32] {
+    static PARTS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    PARTS.get_or_init(|| {
+        // A measurement: which parts, by the protection the title asks for (`8404,1404,2404`).
+        std::env::var("VICTORY_UM_CARVED_PARTS")
+            .map(|v| v.split(',').filter_map(|p| u32::from_str_radix(p.trim(), 16).ok()).collect())
+            .unwrap_or_else(|_| vec![0x8404, 0x1404, 0x2404])
+    })
+}
+
+/// The protection the part at `base` was asked for as.
+fn carved_as(base: usize) -> Option<u32> {
+    let parts = CARVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (&at, &(size, asked)) = parts.range(..=base).next_back()?;
+    (base - at < size).then_some(asked)
+}
+
+fn carved_to_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_UM_CARVED_CARD").as_deref() == Ok("1")
+            && victory_gpu::port_descriptors::all_writers_patched()
+    })
+}
+
+/// Whether `[at, at + len)` lies in one such part.
+fn carved(at: usize, len: usize) -> bool {
+    CARVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&base, &(size, _))| at - base + len <= size)
+}
 
 fn combined_at(at: usize) -> bool {
     COMBINED
@@ -519,6 +577,9 @@ struct Section {
     handle: HANDLE,
     um: u32,
     pages: usize,
+    /// A pool of its own on the card ([`carve`]): mapped whole where the title
+    /// maps its pages.
+    carved: bool,
     home: Mutex<Home>,
 }
 
@@ -529,6 +590,10 @@ struct Home {
     /// The driver's view of the whole pool.
     window: usize,
     settled: bool,
+    /// With [`carved_to_card`]: the pages mapped or written so far, and those
+    /// that went to a pool of their own.
+    used: Vec<bool>,
+    gone: Vec<bool>,
 }
 
 impl Section {
@@ -537,14 +602,24 @@ impl Section {
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
         home.settled = true;
+        if !home.used.is_empty() && index + n <= self.pages {
+            if home.gone[index..index + n].contains(&true) {
+                tracing::warn!("pages written through a pool they have just left: not written");
+                return None;
+            }
+            home.used[index..index + n].fill(true);
+        }
         (index + n <= self.pages && home.window != 0).then(|| home.window + index * PAGE)
     }
 
     /// Called before pages of the section are first mapped, at `at`: memory
     /// the title maps write-combined is the card's own, as its committed
     /// write-combined memory is (`back`).
-    fn settle(&self, at: usize) {
+    fn settle(&self, at: usize, index: usize, n: usize) {
         let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(used) = home.used.get_mut(index..index + n) {
+            used.fill(true);
+        }
         if std::mem::replace(&mut home.settled, true) || !combined_at(at) {
             return;
         }
@@ -553,6 +628,71 @@ impl Section {
             victory_gpu::um::lazy::warm_pool(self.um);
         }
     }
+}
+
+/// Pages first mapped at `base`, in a part the title carved out as
+/// write-combined: from here on they are pages of a pool of their own on the
+/// card, if nothing has used them yet and they follow each other in one
+/// allocation.
+fn carve(base: usize, numbers: &[usize]) {
+    /// Fewer pages are left alone: a pool each would be many.
+    const FEWEST: usize = 16;
+    let n = numbers.len();
+    if !carved_to_card() || n < FEWEST || !carved(base, n * PAGE) {
+        return;
+    }
+    let mut table = page_table_mut();
+    let Some(first) = table.pages.get(&numbers[0]).cloned() else {
+        return;
+    };
+    let follow = numbers.iter().enumerate().all(|(i, number)| {
+        table.pages.get(number).is_some_and(|s| {
+            Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + i
+        })
+    });
+    let mut home = first.section.home.lock().unwrap_or_else(|e| e.into_inner());
+    let part = first.index..first.index + n;
+    if !follow || home.used.is_empty() || home.used[part.clone()].contains(&true) {
+        return;
+    }
+    let Some((id, window)) = victory_gpu::um::pool((n * PAGE) as u64, true) else {
+        return;
+    };
+    home.settled = true;
+    home.used[part.clone()].fill(true);
+    home.gone[part].fill(true);
+    drop(home);
+    let handle = (UNIFIED_HANDLE | id as usize) as HANDLE;
+    victory_gpu::title_memory_section(handle as usize);
+    victory_gpu::um::lazy::warm_pool(id);
+    let section = Arc::new(Section {
+        handle,
+        um: id,
+        pages: n,
+        carved: true,
+        home: Mutex::new(Home {
+            window,
+            settled: true,
+            used: Vec::new(),
+            gone: Vec::new(),
+        }),
+    });
+    for (index, &number) in numbers.iter().enumerate() {
+        let slice = Slice {
+            section: section.clone(),
+            index,
+        };
+        table.pages.insert(number, slice);
+    }
+    if let Some(0x8404) = carved_as(base) {
+        victory_gpu::port_descriptors::on_card(base, n * PAGE);
+    }
+    tracing::info!(
+        at = format_args!("{base:#x}"),
+        mb = (n * PAGE) >> 20,
+        pool = id,
+        "unified memory: pages the title maps write-combined in a part of a reservation have a pool of their own on the card"
+    );
 }
 
 // SAFETY: a section handle may be used from any thread.
@@ -661,9 +801,12 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
         handle,
         um: id,
         pages: n,
+        carved: false,
         home: Mutex::new(Home {
             window,
             settled: false,
+            used: if carved_to_card() { vec![false; n] } else { Vec::new() },
+            gone: if carved_to_card() { vec![false; n] } else { Vec::new() },
         }),
     });
     let mut table = page_table_mut();
@@ -993,6 +1136,9 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         );
         return std::ptr::null_mut();
     }
+    if let Some(numbers) = &pages {
+        carve(base, numbers);
+    }
     let ops = match &pages {
         Some(numbers) => {
             let table = page_table();
@@ -1312,6 +1458,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             unback(address as usize);
             victory_gpu::um::span_gone(address as usize);
             COMBINED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize));
+            CARVED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(address as usize));

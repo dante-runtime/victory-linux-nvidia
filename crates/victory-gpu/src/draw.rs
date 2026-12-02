@@ -2176,7 +2176,7 @@ impl State {
             };
             for u in &group.entries {
                 let at = table + u64::from(u.table_offset_dwords) * 4;
-                let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+                let words = crate::port_descriptors::words(at);
                 let view = crate::descriptor::view(at);
                 let place = crate::records::place(at);
                 let word = view.as_ref().map(crate::descriptor::host::slot_word);
@@ -2239,7 +2239,7 @@ impl State {
             }
             for u in &group.entries {
                 let at = table + u64::from(u.table_offset_dwords) * 4;
-                let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+                let words = crate::port_descriptors::words(at);
                 let view = crate::descriptor::view(at);
                 let range = view.as_ref().and_then(crate::records::expected);
                 let mut bytes = String::new();
@@ -2306,7 +2306,7 @@ impl State {
             }
             for u in &group.entries {
                 let at = table + u64::from(u.table_offset_dwords) * 4;
-                let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+                let words = crate::port_descriptors::words(at);
                 let view = crate::descriptor::view(at);
                 let all = SEEN[0].fetch_add(1, Relaxed) + 1;
                 let mut wrong: u8 = 0;
@@ -2467,7 +2467,7 @@ impl State {
             .map(|&(k, entry)| (k, Some(group.entries[entry].kind)));
         for (k, kind) in named.chain(picked.iter().map(|&k| (k, None))) {
             let at = table + u64::from(k) * 32;
-            let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+            let words = crate::port_descriptors::words(at);
             if words[0] != crate::descriptor::VIEW_TAG {
                 continue;
             }
@@ -2575,7 +2575,7 @@ impl State {
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
         let bytes = n as usize * 32;
         let to = crate::records::aside(bytes)?;
-        unsafe { std::ptr::copy_nonoverlapping(table as *const u8, to as *mut u8, bytes) };
+        unsafe { std::ptr::copy_nonoverlapping(crate::port_descriptors::seen(table) as *const u8, to as *mut u8, bytes) };
         for &k in uncovered {
             let record = (to + k as usize * 32) as *mut [u32; 4];
             let moved = crate::records::place(table + u64::from(k) * 32).and_then(|(from, len)| {

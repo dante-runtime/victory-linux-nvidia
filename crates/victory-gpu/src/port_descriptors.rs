@@ -12,16 +12,155 @@ pub(crate) struct Marks {
     len: AtomicU64,
     slots: AtomicPtr<AtomicU8>,
     chunks: AtomicPtr<AtomicU8>,
+    /// A copy of the heap in the PC's memory, as long as the heap (null:
+    /// none), that everything that writes records writes too: our own reads
+    /// of them go there, whatever memory the heap itself is in.
+    shadow: AtomicPtr<u8>,
 }
 
-const _: () = assert!(size_of::<Marks>() == 32);
+const _: () = assert!(size_of::<Marks>() == 40);
 
 pub(crate) static MARKS: Marks = Marks {
     start: AtomicU64::new(0),
     len: AtomicU64::new(0),
     slots: AtomicPtr::new(std::ptr::null_mut()),
     chunks: AtomicPtr::new(std::ptr::null_mut()),
+    shadow: AtomicPtr::new(std::ptr::null_mut()),
 };
+
+/// The title's table copies that were patched besides its stores
+/// (`victory_loader::descriptor_sites::apply_copies`): the copy of the heap is
+/// kept only if all writers known write it too.
+static TABLE_COPIES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn copies_hooked(patched: usize) {
+    TABLE_COPIES.store(patched, Relaxed);
+}
+
+/// With [`checking`], per part of the heap: slots read, records of the heap the
+/// copy has otherwise or not, records only the copy has.
+static PARTS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// `VICTORY_RECORD_SHADOW=check`: the copy is kept and every record read is
+/// compared with it. The part of the title's frame allocator on the card
+/// (`VICTORY_UM_CARVED_CARD=1`, [`on_card`]) needs the copy too.
+fn shadow_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_RECORD_SHADOW").as_deref() == Ok("check")
+            || std::env::var("VICTORY_UM_CARVED_CARD").as_deref() == Ok("1")
+    })
+}
+
+fn checking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RECORD_SHADOW").as_deref() == Ok("check"))
+}
+
+/// The part of the title's memory that lies on the card and holds records our
+/// reads go to the copy for: its first byte, its length (0: none).
+static ON_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the copy can stand for the heap's records: every writer known is
+/// patched to write it too.
+pub fn all_writers_patched() -> bool {
+    IMAGE[2].load(Relaxed) == 6 && TABLE_COPIES.load(Relaxed) == 3
+}
+
+/// Title memory `[at, at + len)` went to the card: our reads of records there
+/// go to the copy of the heap.
+pub fn on_card(at: usize, len: usize) {
+    ON_CARD[0].store(at as u64, Relaxed);
+    ON_CARD[1].store(len as u64, Release);
+}
+
+/// Where the bytes at `handle` are read: the copy's, if they lie in the part of
+/// the heap that is on the card and there is one.
+#[inline]
+pub(crate) fn seen(handle: u64) -> u64 {
+    if handle.wrapping_sub(ON_CARD[0].load(Relaxed)) >= ON_CARD[1].load(Acquire) {
+        return handle;
+    }
+    let at = handle.wrapping_sub(MARKS.start.load(Relaxed));
+    let shadow = MARKS.shadow.load(Relaxed);
+    if at >= MARKS.len.load(Acquire) || shadow.is_null() {
+        return handle;
+    }
+    shadow as u64 + at
+}
+
+/// The first 16 bytes of the record at `handle`.
+#[inline]
+pub(crate) fn words(handle: u64) -> [u32; 4] {
+    // SAFETY: the handle is a descriptor slot of the title's, or the copy's.
+    let read = |at: u64| unsafe { (at as *const [u32; 4]).read_volatile() };
+    if checking() {
+        check(handle, &read);
+    }
+    read(seen(handle))
+}
+
+#[cold]
+fn check(handle: u64, read: &dyn Fn(u64) -> [u32; 4]) {
+    let at = handle.wrapping_sub(MARKS.start.load(Relaxed));
+    let shadow = MARKS.shadow.load(Relaxed);
+    if at >= MARKS.len.load(Acquire) || shadow.is_null() {
+        return;
+    }
+    // The part of the heap: the cached 10 MB, the 1 MB and the 27 MB after it
+    // (the title's 0x1004, 0x1404 and 0x8404 parts).
+    let slot = at / 32;
+    let part = usize::from(slot >= 327_680) + usize::from(slot >= 360_448);
+    PARTS[part][0].fetch_add(1, Relaxed);
+    let tag = crate::descriptor::VIEW_TAG;
+    let mut pair = ([0; 4], [0; 4]);
+    for _ in 0..4 {
+        pair = (read(handle), read(shadow as u64 + at));
+        if pair.0 == pair.1 || (pair.0[0] != tag && pair.1[0] != tag) {
+            return;
+        }
+        // Between the store into the heap and the one into the copy.
+        (0..200).for_each(|_| std::hint::spin_loop());
+    }
+    // 1: the heap has a record, the copy another or none; 2: only the copy has one.
+    let what = if pair.0[0] == tag { 1 } else { 2 };
+    let n = PARTS[part][what].fetch_add(1, Relaxed) + 1;
+    if n <= 12 || n.is_power_of_two() {
+        tracing::warn!(
+            slot,
+            part,
+            what,
+            n,
+            heap = format_args!("{:x?}", pair.0),
+            copy = format_args!("{:x?}", pair.1),
+            "renderer port 2: a record whose copy is another"
+        );
+    }
+}
+
+/// What `n` bytes written at `to` in the heap are, also in the copy; before
+/// the slots are marked. `from` as it was when the title's copy was made.
+fn shadowed(to: u64, n: u64, write: impl FnOnce(*mut u8, usize, usize)) {
+    let len = MARKS.len.load(Acquire);
+    let shadow = MARKS.shadow.load(Relaxed);
+    if len == 0 || n == 0 || shadow.is_null() {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let (lo, hi) = (to.max(start), to.saturating_add(n).min(start + len));
+    if lo < hi {
+        // SAFETY: inside the copy, which is as long as the heap.
+        write(unsafe { shadow.add((lo - start) as usize) }, (lo - to) as usize, (hi - lo) as usize);
+    }
+}
+
+/// Our own write of a record's first 16 bytes.
+pub(crate) fn record_written(handle: u64, words: &[u32; 4]) {
+    shadowed(handle, 16, |to, skip, n| {
+        // SAFETY: the part of the 16 bytes that lies in the heap.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>().add(skip), to, n) }
+    });
+}
 
 /// Slots a byte of the map of chunks stands for (4 KiB of records).
 const CHUNK: usize = 128;
@@ -89,6 +228,18 @@ fn adopt_now(start: u64, count: u32) -> bool {
             .map(|_| AtomicUsize::new(0))
             .collect(),
     );
+    // (Empty, as the heap's memory is when it is made; never freed, as the maps.)
+    if shadow_wanted() && all_writers_patched() {
+        let copy: &'static mut [u8] = Box::leak(vec![0u8; count * 32].into_boxed_slice());
+        MARKS.shadow.store(copy.as_mut_ptr(), Release);
+        tracing::info!(
+            mb = (count * 32) >> 20,
+            checking = checking(),
+            "renderer port 2: a copy of the view heap in the PC's memory, which our reads go to"
+        );
+    } else if shadow_wanted() {
+        tracing::error!("renderer port 2: no copy of the view heap: not every writer of it is patched");
+    }
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
@@ -117,6 +268,7 @@ pub(crate) fn let_go(start: u64) {
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
     if adopted.as_ref().is_some_and(|a| a.start == start) {
         MARKS.len.store(0, Release);
+        MARKS.shadow.store(std::ptr::null_mut(), Release);
         *adopted = None;
         tracing::info!(
             start = format_args!("{start:#x}"),
@@ -269,6 +421,8 @@ unsafe extern "system-unwind" fn fill(to: *mut u8, byte: i32, len: usize) -> *mu
     let real: unsafe extern "system-unwind" fn(*mut u8, i32, usize) -> *mut u8 =
         unsafe { std::mem::transmute(REAL[2].load(Relaxed)) };
     let result = unsafe { real(to, byte, len) };
+    // SAFETY: the copy's bytes.
+    shadowed(to as u64, len as u64, |to, _, n| unsafe { std::ptr::write_bytes(to, byte as u8, n) });
     mark_range(to as u64, len as u64);
     result
 }
@@ -276,6 +430,16 @@ unsafe extern "system-unwind" fn fill(to: *mut u8, byte: i32, len: usize) -> *mu
 unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: as above.
     unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
+}
+
+/// The title's copy of `n` bytes from `from` to `to`, made: in the copy of the
+/// heap too. (Bytes out of the heap itself come from the copy.)
+fn copy_shadowed(to: *mut u8, from: *const u8, n: usize) {
+    shadowed(to as u64, n as u64, |to, skip, n| {
+        let from = seen(from as u64 + skip as u64) as *const u8;
+        // SAFETY: what the title just copied; `copy`: the two may overlap.
+        unsafe { std::ptr::copy(from, to, n) }
+    });
 }
 
 /// # Safety
@@ -286,6 +450,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
+    copy_shadowed(to, from, n);
     let marked = mark_range(to as u64, n as u64);
     if marked != 0 {
         COPIES[0].fetch_add(1, Relaxed);
@@ -318,6 +483,7 @@ unsafe extern "system-unwind" fn title_copy(to: *mut u8, from: *const u8, n: usi
     let real: Copy = unsafe { std::mem::transmute(TITLE_MEMCPY.load(Relaxed)) };
     // SAFETY: the title's copy, by the function it asked for.
     let out = unsafe { real(to, from, n) };
+    copy_shadowed(to, from, n);
     let marked = mark_range(to as u64, n as u64);
     if marked > 0 {
         TITLE_COPIES[0].fetch_add(1, Relaxed);
@@ -395,6 +561,12 @@ pub(crate) fn line(frames: f64) {
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
+    if checking() {
+        tracing::info!(
+            "renderer port 2: slots read since the start (of them the heap's record otherwise in the copy; a record only in the copy): {:?}",
+            PARTS.each_ref().map(|p| p.each_ref().map(|c| c.load(Relaxed)))
+        );
+    }
     if !working() {
         tracing::info!("renderer port 2: not working, no store of the title's was patched");
         return;
@@ -434,11 +606,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Marks, len), 8);
         assert_eq!(std::mem::offset_of!(Marks, slots), 16);
         assert_eq!(std::mem::offset_of!(Marks, chunks), 24);
+        assert_eq!(std::mem::offset_of!(Marks, shadow), 32);
     }
 
     /// `victory_loader::descriptor_sites::MARKS_LEN` (no dependency on the loader).
     fn victory_loader_marks_len() -> usize {
-        32
+        40
     }
 
     /// A copy marks the slots it wrote a byte of in the marked heap, and

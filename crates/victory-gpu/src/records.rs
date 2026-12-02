@@ -180,7 +180,7 @@ fn key_of(i: u32, generation: u32) -> u64 {
 }
 
 fn read(handle: u64) -> [u32; 4] {
-    unsafe { (handle as *const [u32; 4]).read_volatile() }
+    crate::port_descriptors::words(handle)
 }
 
 struct Table {

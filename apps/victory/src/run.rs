@@ -238,6 +238,7 @@ pub fn run(
             )
         };
         let copies = done.iter().filter(|d| **d == Hooked::Done).count();
+        victory_hle::port_descriptors::copies_hooked(copies);
         println!(
             "renderer port 2: {copies} of {} table copies of the title patched",
             done.len()
