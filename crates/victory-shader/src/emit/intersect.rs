@@ -58,13 +58,14 @@ enum NodeAt {
 }
 
 /// The ray operands, as floats.
-/// `VICTORY_BVH_MISS=1` (off by default): the node test misses every node. While the
-/// structure builder is off (`VICTORY_BVH_BUILDER=0`) the structures are never built, and a
-/// walk of what lies in their memory costs card time and is not the console's. (The linux
+/// The node test misses every node (on by default; `VICTORY_BVH_MISS=0` walks the structures,
+/// which `run.sh` sets whenever `VICTORY_BVH_BUILDER=1`). While the structure builder is off
+/// the structures are never built, and a walk of what lies in their memory costs card time
+/// and is not the console's; it also makes pipeline warms ~27 % faster. (The linux
 /// branch's 2a21f5561, after VIctory-NVIDIA 24a479d32 via Victory-United 6e941f35.) Part of
 /// the translation: the shader cache keys on it.
 pub(super) fn bvh_miss() -> bool {
-    crate::envs::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+    crate::envs::var_os("VICTORY_BVH_MISS").is_none_or(|v| v != "0")
 }
 
 struct Ray {
@@ -216,7 +217,7 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        // With `VICTORY_BVH_MISS=1` every node is missed without being read: a box returns
+        // With ray-walk miss (the default) every node is missed without being read: a box returns
         // no child and a triangle the triangle miss, so a walk ends at its first node.
         let boxes = if bvh_miss() {
             [self.s.m.i32(crate::bvh::NONE); 4]

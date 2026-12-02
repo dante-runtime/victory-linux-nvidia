@@ -85,6 +85,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing (recommended on NVIDIA for now) |
+| `VICTORY_BVH_MISS=0` | Ray walks read the structures even with the builder off (set for you when `VICTORY_BVH_BUILDER=1`) |
 | `VICTORY_SKIP_BINK=1` | Skip the movies that play once (logos, intro) |
 | `MUTE=1` | No sound |
 

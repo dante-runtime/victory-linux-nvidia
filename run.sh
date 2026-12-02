@@ -46,6 +46,9 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Ray walks miss at their first node unless the structures are built (the translator's default; part of the
+# shader cache key, so every mode gets the same value from the same settings).
+if [ "${VICTORY_BVH_BUILDER:-}" = 1 ] && [ -z "${VICTORY_BVH_MISS:-}" ]; then export VICTORY_BVH_MISS=0; fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
