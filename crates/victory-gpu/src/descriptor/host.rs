@@ -542,6 +542,16 @@ pub(crate) struct Spans {
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
 
+/// Whether one of two spans starts inside the other's head: its first
+/// [`HEAD`] bytes, or all of it where it is shorter than that. The title
+/// packs its smallest textures back to back (colour tables of 256 bytes,
+/// sixteen to a 4 KiB block): they start well within [`HEAD`] of one
+/// another and share no byte.
+fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    let (low, low_end, high) = if a <= b { (a, a_end, b) } else { (b, b_end, a) };
+    high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
+}
+
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
@@ -577,7 +587,9 @@ impl Spans {
     /// views that start within [`HEAD`] bytes of it, at another address or
     /// with another length: no two textures share the block of their
     /// smallest levels, and a view that only reaches into the address range
-    /// of an older texture's larger levels says nothing. (Any overlap at
+    /// of an older texture's larger levels says nothing. A texture shorter
+    /// than [`HEAD`] has no head past its end ([`heads_meet`]): the next one
+    /// may start right after it. (Any overlap at
     /// full size was the rule until run 188, where it made null the slots
     /// of textures packed that way: each view written took its neighbours
     /// out of the queue and off the card, for good.) Otherwise (a draw made
@@ -598,6 +610,7 @@ impl Spans {
         let clashing: Vec<u64> = self
             .by_start
             .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+            .filter(|&(&at, span)| heads_meet(at, span.0, start, end))
             .map(|(at, _)| *at)
             .collect();
         let mut stale = Vec::new();
@@ -610,9 +623,10 @@ impl Spans {
             }
             if let Some((old_end, slots)) = self.by_start.remove(&at) {
                 // The first of them are said with both spans, to tell a
-                // replacement from a neighbour in one launch's log.
+                // replacement from a neighbour in one launch's log. (Not
+                // views at address 0, of no memory: they were nearly all.)
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+                if start != 0 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
                     tracing::info!(
                         slot = index,
                         start = format_args!("{start:#x}"),
@@ -5848,6 +5862,39 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// Textures smaller than the 4 KiB head, back to back: the colour tables
+    /// far buildings take their walls' tint from are 256 bytes each (three of
+    /// a run's log, where writing one made its neighbours null and the walls
+    /// black). Writing any of them leaves the others; one written where
+    /// another lies still takes its place.
+    #[test]
+    fn small_neighbours_stay() {
+        let mut spans = Spans::default();
+        let at = 0xc_042b_e000u64;
+        let table = |from: u64| (at + from, at + from + 0x100);
+        let (a, b, c) = (table(0), table(0x100), table(0xa00));
+        assert!(spans.note(76_523, a.0, a.1, true).is_empty());
+        assert!(spans.note(97_420, b.0, b.1, true).is_empty());
+        assert!(spans.note(127_320, c.0, c.1, true).is_empty());
+        assert!(spans.note(76_523, a.0, a.1, true).is_empty());
+        assert_eq!(spans.slots_at(a.0), [76_523]);
+        assert_eq!(spans.slots_at(b.0), [97_420]);
+        // Inside two others' bytes: those are stale, their neighbour is not.
+        let (from, to) = (a.0 + 0x80, a.0 + 0x180);
+        assert_eq!(spans.note(5, from, to, true), [76_523, 97_420]);
+        assert_eq!(spans.slots_at(c.0), [127_320]);
+        // At the same start with another length, as before.
+        assert_eq!(spans.note(6, c.0, c.0 + 0x400, true), [127_320]);
+        // A whole 4 KiB block written over small ones takes their place.
+        assert_eq!(spans.note(7, at, at + 0x1000, true), [5, 6]);
+        // A larger texture's head is its first 4 KiB, as before.
+        let big = 0xb_86bf_8000u64;
+        let (near, far) = (big + 0x800, big + 0x2800);
+        assert!(spans.note(8, big, big + 0x2c000, true).is_empty());
+        assert_eq!(spans.note(9, near, near + 0x2c000, true), [8]);
+        assert!(spans.note(10, far, far + 0x2c000, true).is_empty());
     }
 
     /// Textures of which only the smallest levels are held, packed into
