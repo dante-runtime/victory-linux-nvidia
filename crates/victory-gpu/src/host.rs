@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -3061,6 +3061,7 @@ fn relay_worker() {
             "no event for the thread that lands submissions sent ahead"
         ));
     };
+    let mut failed_waits = 0u64;
     loop {
         let next = {
             let mut line = line();
@@ -3103,12 +3104,38 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
+                let failed = match unsafe { host.fence.SetEventOnCompletion(target, event) } {
+                    Err(e) => Some(format!("SetEventOnCompletion: {e}")),
+                    Ok(()) => {
+                        // SAFETY: this thread's event, never closed.
+                        let status = unsafe { WaitForSingleObject(event, INFINITE) };
+                        (status != WAIT_OBJECT_0).then(|| {
+                            let e = std::io::Error::last_os_error();
+                            format!("WaitForSingleObject: {:#x}, {e}", status.0)
+                        })
+                    }
                 };
-                if waited.is_err() {
+                // Reported, and tried again: nothing lands by it, as the
+                // fence's value is read anew above. (The 1st, 2nd, 4th, 8th
+                // ... failure, so that the log does not fill.)
+                if let Some(what) = failed {
+                    failed_waits += 1;
+                    if failed_waits.is_power_of_two() {
+                        // SAFETY: plain queries.
+                        let (completed, removed) = unsafe {
+                            (
+                                host.fence.GetCompletedValue(),
+                                host.device.GetDeviceRemovedReason().err(),
+                            )
+                        };
+                        tracing::error!(
+                            target_value = target,
+                            completed,
+                            ?removed,
+                            failed_waits,
+                            "relay: the wait for the card failed, trying again: {what}"
+                        );
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3701,8 +3728,13 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                // `u64::MAX` is no value the card reaches: it is what the fence
+                // answers when the device is gone.
+                // SAFETY: plain queries.
+                if unsafe {
+                    self.device.GetDeviceRemovedReason().is_err()
+                        || self.fence.GetCompletedValue() == u64::MAX
+                } {
                     let runs: Vec<&HostList> = flights
                         .iter()
                         .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
