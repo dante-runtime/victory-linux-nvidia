@@ -747,6 +747,7 @@ alias_unmap(uint64_t at, uint64_t size)
 /* The card's side                                                          */
 
 static void *flusher(void *);
+static void *hot_thread(void *);
 
 static void
 user_add(Device *d)
@@ -760,6 +761,12 @@ user_add(Device *d)
     * title maps, so that a submission rarely has them to make or to wait for.
     * Off: under stress_layer.c (four threads mapping ~50,000 times a second) it
     * stalls; the game maps ~650 times a second. */
+   static bool hot_started;
+   pthread_t h;
+   if (!hot_started && getenv("VICTORY_UM_HOT_LIST") && !pthread_create(&h, NULL, hot_thread, NULL)) {
+      pthread_detach(h);
+      hot_started = true;
+   }
    const char *e = getenv("VICTORY_UM_FLUSH_THREAD");
    if (!um.flusher && e && !strcmp(e, "1")) {
       pthread_t t;
@@ -1241,6 +1248,229 @@ residency_log(Device *d)
        (unsigned long long)(um.pool_bytes[1] >> 20), (unsigned long long)(um.pool_bytes[0] >> 20), heaps, scan_ms);
 }
 
+/* Measurement only, off without VICTORY_UM_HOT_LIST=<file>: how much the card gains when it reads chosen pages of title
+ * memory from its own memory. VICTORY_UM_HOT_MB (300) of it is taken early, before textures fill the card; when the file
+ * appears (lines "<start> <end>", hex title addresses, read once), its pages that lie in RAM and whose bytes stay the same
+ * for three seconds are kept, and then the card is shown copies of them and the pages themselves in turn, each for
+ * VICTORY_UM_HOT_CYCLE_S (6) seconds. The processor keeps RAM throughout; copies are made afresh at each start of a
+ * phase and pages that changed since the last one are left out from then on. */
+static struct {
+   int state; /* 0 not read, 1 to take memory, 2 waiting for the list, 3 checking, 4 in turn, 5 off */
+   const char *path;
+   uint64_t cap;
+   int64_t cycle, next;
+   Pool *pool;
+   char *copy;
+   uint64_t *pages, *hash;
+   bool *out;
+   uint32_t count, checks, shown_pages;
+   bool shown;
+   struct { uint32_t id; const char *at; uint64_t size; } maps[64];
+   uint32_t map_count;
+} hot;
+
+static const char *
+hot_bytes(uint64_t page, bool *card)
+{
+   const uint64_t kept = um.static_pages[page];
+   um.static_pages[page] = 0;
+   const uint64_t entry = page_wanted(um.space_start + page * PAGE);
+   um.static_pages[page] = kept;
+   Pool *pool = entry ? map_get(&um.ids, entry >> 32) : NULL;
+   if (!pool || pool->card || pool->fd < 0) {
+      *card = pool && pool->card;
+      return NULL;
+   }
+   const uint64_t at = ((entry & 0xffffffffu) - 1) * PAGE;
+   for (uint32_t i = 0; i < hot.map_count; i++)
+      if (hot.maps[i].id == pool->id)
+         return at + PAGE <= hot.maps[i].size ? hot.maps[i].at + at : NULL;
+   if (hot.map_count == 64)
+      return NULL;
+   void *m = mmap(NULL, pool->size, PROT_READ, MAP_SHARED, pool->fd, 0);
+   if (m == MAP_FAILED)
+      return NULL;
+   hot.maps[hot.map_count].id = pool->id;
+   hot.maps[hot.map_count].at = m;
+   hot.maps[hot.map_count++].size = pool->size;
+   return at + PAGE <= pool->size ? (const char *)m + at : NULL;
+}
+
+static uint64_t
+hot_hash(const char *bytes)
+{
+   uint64_t h = 1469598103934665603ull;
+   const uint64_t *w = (const uint64_t *)bytes;
+   for (uint32_t i = 0; i < PAGE / 8; i++)
+      h = (h ^ w[i]) * 1099511628211ull;
+   return h;
+}
+
+static void
+hot_said(const char *what)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_REALTIME, &t);
+   struct tm utc;
+   gmtime_r(&t.tv_sec, &utc);
+   say(1, "hot %02d:%02d:%02d.%03dZ %s: %u pages (%u MiB) shown, %u left out of %u", utc.tm_hour, utc.tm_min, utc.tm_sec,
+       (int)(t.tv_nsec / 1000000), what, hot.shown_pages, hot.shown_pages / 16, hot.count - hot.shown_pages, hot.count);
+}
+
+/* True if anything was marked for the card. */
+static bool
+hot_tick(Device *d)
+{
+   if (hot.state == 5)
+      return false;
+   const int64_t now = now_ns();
+   if (!hot.state) {
+      hot.path = getenv("VICTORY_UM_HOT_LIST");
+      const char *mb = getenv("VICTORY_UM_HOT_MB"), *s = getenv("VICTORY_UM_HOT_CYCLE_S");
+      hot.cap = (mb ? strtoull(mb, NULL, 0) : 300) << 20;
+      hot.cycle = (s ? strtoll(s, NULL, 0) : 6) * 1000000000ll;
+      hot.state = hot.path ? 1 : 5;
+      return false;
+   }
+   if (!d->table || !um.space_declared || now < hot.next)
+      return false;
+   if (hot.state == 1) {
+      if (now - um.space_declared < 3000000000ll)
+         return false;
+      const uint64_t pages = (um.space_end - um.space_start) / PAGE;
+      Device *owner = NULL;
+      for (uint64_t p = 0; p < pages && !owner; p++) {
+         Pool *pool = d->table[p] ? map_get(&um.ids, d->table[p] >> 32) : NULL;
+         owner = pool && !pool->card ? pool->owner : NULL;
+      }
+      if (!owner)
+         return false;
+      hot.state = 5;
+      const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      uint32_t type = UINT32_MAX;
+      for (uint32_t t = 0; t < owner->memory.memoryTypeCount && type == UINT32_MAX; t++)
+         if (owner->memory.memoryTypes[t].propertyFlags == want)
+            type = t;
+      if (type == UINT32_MAX)
+         return false;
+      VkExportMemoryAllocateInfo export = {
+         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+      VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &export,
+                                   .allocationSize = hot.cap, .memoryTypeIndex = type};
+      Pool *pool = calloc(1, sizeof(*pool));
+      pool->owner = owner;
+      pool->type = type;
+      pool->card = true;
+      pool->size = hot.cap;
+      VkMemoryGetFdInfoKHR get = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                                  .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+      void *view = NULL;
+      VkResult r = owner->AllocateMemory(owner->device, &info, NULL, &pool->memory);
+      get.memory = pool->memory;
+      um.static_pages = mmap(NULL, pages * sizeof(*um.static_pages), PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      if (um.static_pages == MAP_FAILED)
+         um.static_pages = NULL;
+      if (r || !um.static_pages || owner->GetMemoryFdKHR(owner->device, &get, &pool->fd) ||
+          owner->MapMemory(owner->device, pool->memory, 0, pool->size, 0, &view) || !view) {
+         say(1, "hot pages: no %llu MiB of card memory (VkResult %d): off", (unsigned long long)(hot.cap >> 20), r);
+         return false;
+      }
+      pool->id = um.next_id++;
+      map_put(&um.ids, pool->id, pool);
+      hot.pool = pool;
+      hot.copy = view;
+      hot.state = 2;
+      say(1, "hot pages: %llu MiB of card memory taken; waiting for %s", (unsigned long long)(hot.cap >> 20), hot.path);
+      return false;
+   }
+   if (hot.state == 2) {
+      hot.next = now + 500000000ll;
+      FILE *f = fopen(hot.path, "r");
+      if (!f)
+         return false;
+      const uint32_t most = hot.cap / PAGE;
+      const uint64_t pages = (um.space_end - um.space_start) / PAGE;
+      hot.pages = calloc(most, sizeof(uint64_t));
+      hot.hash = calloc(most, sizeof(uint64_t));
+      hot.out = calloc(most, sizeof(bool));
+      unsigned long long from, to;
+      uint64_t left = 0;
+      while (fscanf(f, "%llx %llx", &from, &to) == 2)
+         for (uint64_t at = from & ~(PAGE - 1); at < to; at += PAGE) {
+            if (at < um.space_start || at + PAGE > um.space_end || (at - um.space_start) / PAGE >= pages)
+               continue;
+            const uint64_t p = (at - um.space_start) / PAGE;
+            bool card = false;
+            const char *b = hot_bytes(p, &card);
+            if (!b || hot.count == most) {
+               left++;
+               continue;
+            }
+            hot.hash[hot.count] = hot_hash(b);
+            hot.pages[hot.count++] = p;
+         }
+      fclose(f);
+      say(1, "hot pages: list read, %u pages of it in RAM (%u MiB), %llu not (card, unmapped or no room)", hot.count,
+          hot.count / 16, (unsigned long long)left);
+      hot.state = hot.count ? 3 : 5;
+      hot.next = now + 1000000000ll;
+      return false;
+   }
+   if (hot.state == 3) {
+      uint32_t changed = 0;
+      for (uint32_t i = 0; i < hot.count; i++) {
+         bool card;
+         const char *b = hot.out[i] ? NULL : hot_bytes(hot.pages[i], &card);
+         const uint64_t h = b ? hot_hash(b) : 0;
+         if (!hot.out[i] && (!b || h != hot.hash[i])) {
+            hot.out[i] = true;
+            changed++;
+         }
+      }
+      say(1, "hot pages: check %u: %u pages changed and are left out", ++hot.checks, changed);
+      hot.next = now + 1000000000ll;
+      if (hot.checks == 3) {
+         hot.state = 4;
+         hot.next = now + hot.cycle;
+         hot_said("off");
+      }
+      return false;
+   }
+   /* In turn: the copies made afresh, or the pages themselves. */
+   const int64_t t0 = now_ns();
+   hot.shown = !hot.shown;
+   hot.shown_pages = 0;
+   for (uint32_t i = 0; i < hot.count; i++) {
+      if (hot.out[i])
+         continue;
+      const uint64_t p = hot.pages[i], at = um.space_start + p * PAGE;
+      bool card;
+      const char *b = hot_bytes(p, &card);
+      if (hot.shown) {
+         if (!b || hot_hash(b) != hot.hash[i]) {
+            hot.out[i] = true;
+            continue;
+         }
+         memcpy(hot.copy + (uint64_t)i * PAGE, b, PAGE);
+         um.static_pages[p] = page_entry(hot.pool, i);
+         hot.shown_pages++;
+      } else {
+         /* What the title wrote meanwhile: such a page must not be shown again. */
+         if (!b || hot_hash(b) != hot.hash[i])
+            hot.out[i] = true;
+         um.static_pages[p] = 0;
+      }
+      dirty(at, at + PAGE);
+   }
+   hot_said(hot.shown ? "on" : "off");
+   say(1, "hot pages: the turn took %.1f ms", (now_ns() - t0) / 1e6);
+   hot.next = now_ns() + hot.cycle;
+   return true;
+}
+
 /* Shows the card what changed since the last submission: under um.lock. */
 static void
 flush(Device *d)
@@ -1288,6 +1518,23 @@ flush(Device *d)
    if (took > um.counts[C_FLUSH_MAX_NS])
       um.counts[C_FLUSH_MAX_NS] = took;
    stats();
+}
+
+static void *
+hot_thread(void *unused)
+{
+   (void)unused;
+   for (;;) {
+      usleep(100000);
+      pthread_mutex_lock(&um.lock);
+      for (uint32_t u = 0; u < um.user_count && hot.state != 5; u++)
+         if (hot_tick(um.users[u]))
+            flush(um.users[u]);
+      const bool over = hot.state == 5;
+      pthread_mutex_unlock(&um.lock);
+      if (over)
+         return NULL;
+   }
 }
 
 static void *
@@ -1938,6 +2185,10 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    }
    patched.enabledExtensionCount = name_count;
    patched.ppEnabledExtensionNames = names;
+   if (!um_device)
+      say(1, "device extensions: VK_NV_raw_access_chains %s, VK_EXT_descriptor_heap %s",
+          has_extension(names, name_count, "VK_NV_raw_access_chains") ? "on" : "off",
+          has_extension(names, name_count, "VK_EXT_descriptor_heap") ? "on" : "off");
 
    bool card = nvidia && dma_buf && !um_device;
    uint32_t family = UINT32_MAX, index = 0;
