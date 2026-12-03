@@ -9,6 +9,14 @@ Build and run it as the upstream README says: `./setup.sh`, `./run.sh shaders`, 
 after the mode (`run.sh` clears `VICTORY_*` from the environment), e.g.
 `./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UM_LOG=1 VICTORY_UM_RESIDENCY_LOG=2000`.
 
+## Update (2026-12-02): the wrap-up
+
+Kowalski is feature-frozen; the state, the corrected frame times and the known issues are in the README. **Updating:**
+`./setup.sh`, `./run.sh shaders`, then `./run.sh warm` once (the translator changed). If the game dies while the world
+loads, please send the kernel's line (`journalctl -k | grep Xid`) and how often it happens to you. Some people see
+fewer GPU hangs with `VK_NV_raw_access_chains` off (`VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, reported on
+other builds); it needs a full `warm` with the same variable set, and we have not shown that it helps here.
+
 ## Update (2026-12-01, evening): shaders stop compiling during play (branch `Kowalski`)
 
 This branch was `um-nvidia-testing`; it is now `Kowalski` (GitHub redirects the old name). What changed:
