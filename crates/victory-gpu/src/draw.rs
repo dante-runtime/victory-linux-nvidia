@@ -2403,6 +2403,18 @@ impl State {
                 ));
             }
             let Some(direct) = table.checked_sub(space).filter(|&at| at < REACH) else {
+                // Unplaced descriptor heaps (e.g. console FidelityFX) live in
+                // PortHeap above the GPU's direct 3.5 GiB reach: copy the table
+                // into the reachable aside ring, just like CPU-only reservations.
+                let n = group.max_dword / 8 + 1;
+                if self.heap_of(table).is_some_and(|h| {
+                    h.index(table)
+                        .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
+                }) && let Some(copy) = self.beside(list, table, n, &[])
+                {
+                    made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
+                    continue;
+                }
                 once!(
                     table = format_args!("{table:#x}"),
                     "a descriptor table outside the card's first reach of title memory reads nothing"
