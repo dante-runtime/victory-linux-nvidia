@@ -131,3 +131,34 @@ then the driver went: `nvidia-modeset/kthread_q`, `kwin_wayland`, `vesktop`,
 Killing the game did not release it. Only a reboot clears it. Keep the budget
 at 6,500 MB or below and do not raise the output size while the frame line
 reports copies climbing.
+
+## Keeping the wedge from taking the desktop (linux/tools/vram-guard.py)
+
+The card's exhaustion is survivable; the wedged desktop is not. The guard runs
+beside the title and ends it on the first sign that the driver is failing,
+before the allocator drags `nvidia-modeset/kthread_q` and `kwin_wayland` into
+`D` state with it.
+
+```sh
+python3 linux/tools/vram-guard.py --nvrm --limit-mb 8000 --count 3 --interval 1 \
+    --log "$VICTORY_LINUX_WORK/logs/vram-guard.log"
+```
+
+Four tripwires, each with its own exit code, so a tripped run says why:
+
+| signal | exit | why it is the right one |
+|---|---|---|
+| new `NV_ERR_NO_MEMORY` / `Xid` line in the kernel log (`--nvrm`) | 5 | the earliest reliable sign; the driver says it is out of memory before anything hangs |
+| `nvidia-smi` query slower than `--slow` (2 s) | 4 | the allocator is already thrashing inside the driver |
+| `nvidia-smi` failing 3 readings running | 3 | the driver has stopped answering |
+| real usage at `--limit-mb` for `--count` readings | 2 | a runaway that has not reached the driver yet |
+
+An absolute threshold alone is useless here: healthy runs on this rig sit at
+7,849 of 8,188 MB, and the run that wedged was not above that at its last
+readable sample. The kernel-log and latency signals are the ones that fire.
+
+Tested against stubs for all five paths (trip, quiet exit, blind driver, slow
+query, driver OOM line); the launcher starts it with `--nvrm` and
+`VICTORY_VRAM_BUDGET_MB` now defaults to 6,000 to leave the driver headroom for
+its own allocations. What it cannot do is save a wedge that happens between two
+samples: userspace has no earlier signal than the kernel's first OOM line.
