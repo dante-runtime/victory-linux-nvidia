@@ -190,3 +190,29 @@ touch the proprietary driver (whose `mapping_list.c` is not available to build).
 Verify after the reboot: `Failed to insert new mapping node` may still appear in
 dmesg during a long session - that is the bug's precondition, and the machine
 should now survive it. The old behaviour was the desktop dying right after it.
+
+### Correction: on this box the module is CachyOS-built, and 580 avoids the bug entirely
+
+This machine runs the CachyOS kernel packages that build the NVIDIA module
+themselves (`linux-cachyos-nvidia-open`, `linux-cachyos-eac-nvidia-open`), signed
+by CachyOS because the EAC boot runs `module.sig_enforce=1`. Consequences:
+
+- `fix-nvrm-mapping.sh` (DKMS route) does not apply here, and swapping in
+  `nvidia-open-dkms` is a verified dead end (arch-secure-boot-eac: Arch's DKMS
+  package `Conflicts: NVIDIA-MODULE`, which the CachyOS kernel package provides).
+- Rebuilding the kernel package locally is worse: the kernel itself would no
+  longer carry the CachyOS EAC signature, and `eac-status` fails on exactly that.
+
+Checked the driver sources directly instead:
+
+| driver | `DevMemoryTable` refs in `mapping_list.c` | unlink on the mapping-failure path |
+|---|---|---|
+| 620.85.02 | 5 | yes - unconditional, the bug |
+| 580.196.11, 580.178.04 | 2 (enumeration only) | none - the path just frees the node and returns |
+
+So the **580 branch cannot hit this bug**: the per-object node insertion that
+620 gets wrong does not exist there. CachyOS publishes the 580 pair signed
+(`nvidia-580xx-utils`, `linux-cachyos-eac-nvidia-580xx`), which keeps Secure Boot
+and EAC valid with no local signing and no kernel build. That is the
+package-managed fix; carrying PR #1542 is the option for staying on 620, and it
+needs CachyOS to ship it (upstream #1542 is still open, unmerged).
