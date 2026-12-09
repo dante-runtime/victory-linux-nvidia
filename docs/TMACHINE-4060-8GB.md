@@ -97,3 +97,37 @@ Wine/Wayland. Two consequences:
   moments.
 - A connected gamepad suppresses the keyboard's stand-in pad; the scripted keys
   then press nothing. The title listens to the pad it started with.
+
+## The 0.5 floor is validation, not a limit (2026-12-09, later)
+
+`parse_render_scale` in `crates/victory-loader/src/resolution.rs` accepted only
+0.5-1.0. That filter, not the upscaler, is what kept the frame rate down: the
+title's own upscaler takes any scale at +0x90 and the patch writes it straight
+in. Widening the filter to 0.25-1.0 (this branch) measured:
+
+| Output | Render | UI | fps |
+|---|---|---|---|
+| 1280x720 | 0.5 | scaled 1.5x by the compositor, too large | 28.9 |
+| 1920x1080 | 0.5 | correct | 24.8 |
+| 1920x1080 | 0.4 | correct | 27.6 |
+| 1920x1080 | 0.3 | correct | **29.1** (peak 30.0) |
+
+So 1080p output at 0.3 gives both a correctly-sized HUD and the cap. The price
+is a 576x324 3D buffer: soft, and thin geometry shimmers more than at 0.5. The
+load log confirms what was applied: `the title's own upscaler's render scale
+(0.3) ... Done`.
+
+**Ceiling that does not move.** The title's largest render size (+0x94,
+`max(2/3, scale)`) stays at 2/3 whatever is asked, and there is no patch site
+for it in this fork, so scales under 2/3 shrink the upscaler's input only. That
+is why 0.5 -> 0.3 bought 3.2 fps and not the 2.8x the pixel count suggests.
+
+## Letting it fill the card wedges the GPU
+
+A run at 1664x936 with the VRAM budget saturated ended with `no card copy for a
+title buffer of 64 KiB: the card has 5306 MB in use of a budget of 5306 MB`,
+then the driver went: `nvidia-modeset/kthread_q`, `kwin_wayland`, `vesktop`,
+`rustdesk` and even `nvidia-smi` in `D` state, CPU mostly idle, SSH still fine.
+Killing the game did not release it. Only a reboot clears it. Keep the budget
+at 6,500 MB or below and do not raise the output size while the frame line
+reports copies climbing.
