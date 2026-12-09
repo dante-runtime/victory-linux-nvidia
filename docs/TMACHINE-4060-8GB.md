@@ -162,3 +162,31 @@ query, driver OOM line); the launcher starts it with `--nvrm` and
 `VICTORY_VRAM_BUDGET_MB` now defaults to 6,000 to leave the driver headroom for
 its own allocations. What it cannot do is save a wedge that happens between two
 samples: userspace has no earlier signal than the kernel's first OOM line.
+
+## The freeze is an NVIDIA bug with a fix (PR #1542)
+
+The wedge is not this title wearing the card out; it is a bug in the open kernel
+modules, and it reproduces on exactly this configuration (620.85.02,
+7.3.7-cachyos, KDE Wayland, Proton).
+
+In `src/nvidia/src/kernel/rmapi/mapping_list.c`, `intermapRegisterDmaMapping`
+inserts the object's node into the device-wide `DevMemoryTable` on the first DMA
+mapping, and `intermapDelDmaMapping` removes it on the last. When a *second*
+mapping fails to register (overlapping address range), the error path calls
+`btreeUnlink` on that node unconditionally - even though an earlier, still-live
+mapping is what put it there. The object keeps mappings while its table entry is
+gone, and removing the last mapping later unlinks a node that no longer exists:
+a general protection fault inside the driver, or a cycle in the btree whose
+lookup never terminates *while holding the RM lock*. Every GPU client blocks in
+`D` and the desktop never repaints.
+
+PR NVIDIA/open-gpu-kernel-modules#1542 tracks whether the node was actually
+inserted (`bDevMemoryTableNodeInserted`) and unlinks only then. The reporter ran
+12 hours of gameplay on 620.85.02 with it applied: 21 mapping failures, no
+freezes. `linux/tools/fix-nvrm-mapping.sh` applies it to the installed DKMS
+tree, rebuilds and installs the module for the running kernel, and refuses to
+touch the proprietary driver (whose `mapping_list.c` is not available to build).
+
+Verify after the reboot: `Failed to insert new mapping node` may still appear in
+dmesg during a long session - that is the bug's precondition, and the machine
+should now survive it. The old behaviour was the desktop dying right after it.
